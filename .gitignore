@@ -129,3 +129,7 @@ AGENTS.md
 tests/
 # agent 模式默认输出目录
 agent-out/
+
+# Mimosa 本地安全扫描产物
+.mimosa/
+.ruff_cache/
