@@ -4,11 +4,8 @@
 # Github: https://github.com/kelvinBen/AppInfoScanner
 # Gitee: https://gitee.com/kelvin_ben/AppInfoScanner
 # AppInfoScanner i18n：按系统语言输出提示。
-#
-# 语言判定优先级: APPINFO_LANG 环境变量 > LC_ALL/LC_MESSAGES/LANG > locale 探测，
-# 均无法判定时默认 zh(现有主要用户群)。
-# 边界约定：仅翻译 UI 提示(标题/错误/进度/摘要)；config.toml 中的描述性内容
-# (CVE/权限/厂商说明等)是用户数据，保持原文不做翻译。
+# 优先级 APPINFO_LANG > LC_ALL/LC_MESSAGES/LANG > locale 探测，判不了默认 zh。
+# 只翻译 UI 提示(标题/错误/进度/摘要)；config 里的 CVE/权限/厂商说明是用户数据，不译。
 import os
 import locale
 
@@ -32,13 +29,17 @@ _CATALOG = {
     "[*] Output root: {}": {"zh": "[*] 输出根目录: {}", "en": "[*] Output root: {}"},
     "[*] Create directory {}": {"zh": "[*] 创建目录 {}", "en": "[*] Create directory {}"},
     "[*] Result directory: {}": {"zh": "[*] 结果目录: {}", "en": "[*] Result directory: {}"},
-    "[*] AppInfoScanner v1.0.10 start: {} {}": {"zh": "[*] AppInfoScanner v1.0.10 启动: {} {}", "en": "[*] AppInfoScanner v1.0.10 start: {} {}"},
+    "[*] AppInfoScanner v{} start: {} {}": {"zh": "[*] AppInfoScanner v{} 启动: {} {}", "en": "[*] AppInfoScanner v{} start: {} {}"},
     # ---- 工作区/配置 ----
     "[*] Deploy config to workspace: {}": {"zh": "[*] 部署配置到工作区: {}", "en": "[*] Deploy config to workspace: {}"},
     "[*] Deploy tools to workspace: {}": {"zh": "[*] 部署工具到工作区: {}", "en": "[*] Deploy tools to workspace: {}"},
-    "[*] Migrated workspace config: config.py -> {} (原文件保留为 config.py.bak)": {"zh": "[*] 旧版配置已迁移: config.py -> {} (原文件保留为 config.py.bak)", "en": "[*] Migrated legacy config: config.py -> {} (backup kept as config.py.bak)"},
+    "[*] Migrated workspace config: config.py -> {} (backup kept as config.py.bak)": {"zh": "[*] 旧版配置已迁移: config.py -> {} (原文件保留为 config.py.bak)", "en": "[*] Migrated workspace config: config.py -> {} (backup kept as config.py.bak)"},
     "[-] Migrate legacy config failed ({}), deploy default config.toml": {"zh": "[-] 旧配置迁移失败 ({})，改为部署默认 config.toml", "en": "[-] Migrate legacy config failed ({}), deploy default config.toml"},
     "[-] Load workspace config failed ({}), fallback to built-in config": {"zh": "[-] 工作区配置加载失败 ({})，回退内置默认配置", "en": "[-] Load workspace config failed ({}), fallback to built-in config"},
+    "[-] __removed__ target not rule-managed: {}": {"zh": "[-] __removed__ 中的键不是托管规则项，删除未生效: {}", "en": "[-] __removed__ target not rule-managed: {}"},
+    "[-] __removed__ item not found (copy the exact text): {} = {}": {"zh": "[-] __removed__ 中的 {} 项未找到，请核对原文: {}", "en": "[-] __removed__ item not found (copy the exact text): {} = {}"},
+    "[+] Config migrated to v{}": {"zh": "[+] 配置已迁移到 v{}", "en": "[+] Config migrated to v{}"},
+    "[*] Config is compatible, no migration needed": {"zh": "[*] 配置格式兼容, 无需迁移", "en": "[*] Config is compatible, no migration needed"},
     # ---- 环境/命令 ----
     "[*] Java not found, auto-installing via {}...": {"zh": "[*] 未找到 Java，正在通过 {} 自动安装...", "en": "[*] Java not found, auto-installing via {}..."},
     "[+] Java installed successfully": {"zh": "[+] Java 安装成功", "en": "[+] Java installed successfully"},
@@ -46,9 +47,12 @@ _CATALOG = {
     "[*] adb not found, auto-installing via {}...": {"zh": "[*] 未找到 adb，正在通过 {} 自动安装...", "en": "[*] adb not found, auto-installing via {}..."},
     "[+] adb installed successfully": {"zh": "[+] adb 安装成功", "en": "[+] adb installed successfully"},
     "[-] adb auto-install failed, please install android platform-tools manually": {"zh": "[-] adb 自动安装失败，请手动安装 android platform-tools", "en": "[-] adb auto-install failed, please install android platform-tools manually"},
-    "[*] frida not found, auto-installing via pip...": {"zh": "[*] 未找到 frida，正在通过 pip 自动安装...", "en": "[*] frida not found, auto-installing via pip..."},
+    "[*] {} not found, auto-installing via pip...": {"zh": "[*] 未找到 {}，正在通过 pip 自动安装...", "en": "[*] {} not found, auto-installing via pip..."},
+    "[*] pip install target interpreter: {}": {"zh": "[*] pip 安装落点解释器: {}（--user 会遮蔽该解释器自带的同名包）", "en": "[*] pip install target interpreter: {} (--user shadows same-named packages already in this interpreter)"},
+    "[!] frida version drift vs pinned set: {} (left untouched)": {"zh": "[!] 已安装 frida 与锁定版本不一致: {}（不覆盖现有环境）", "en": "[!] frida version drift vs pinned set: {} (left untouched)"},
+    "[*] {} missing but auto-install is disabled by APPINFO_SKIP_FRIDA_INSTALL; install manually: {}": {"zh": "[*] 缺少 {}，但 APPINFO_SKIP_FRIDA_INSTALL 已禁用自动安装；请手动执行: {}", "en": "[*] {} missing but auto-install is disabled by APPINFO_SKIP_FRIDA_INSTALL; install manually: {}"},
     "[+] frida installed successfully": {"zh": "[+] frida 安装成功", "en": "[+] frida installed successfully"},
-    "[-] frida auto-install failed, run: python3 -m pip install frida-tools": {"zh": "[-] frida 自动安装失败，请执行: python3 -m pip install frida-tools", "en": "[-] frida auto-install failed, run: python3 -m pip install frida-tools"},
+    "[-] frida auto-install failed, run: {}": {"zh": "[-] frida 自动安装失败，请执行: {}", "en": "[-] frida auto-install failed, run: {}"},
     "[*] frida core {} <-> frida-server {} aligned ({})": {"zh": "[*] frida core {} 与 frida-server {} 版本一致 ({})", "en": "[*] frida core {} <-> frida-server {} aligned ({})"},
     "[-] frida-server version mismatch: bundled {} vs core {}, downloading matching release...": {"zh": "[-] frida-server 版本不匹配: 自带 {} 与 core {} 不一致，正在下载匹配版本...", "en": "[-] frida-server version mismatch: bundled {} vs core {}, downloading matching release..."},
     "[+] frida-server {} downloaded for {}": {"zh": "[+] frida-server {} 已下载 ({})", "en": "[+] frida-server {} downloaded for {}"},
@@ -64,7 +68,7 @@ _CATALOG = {
     "[-] Invalid IPA file: {}": {"zh": "[-] 无效的 IPA 文件: {}", "en": "[-] Invalid IPA file: {}"},
     "File download failed! Please check the URL/network or configure headers, data and method in config.toml, then download manually.": {"zh": "文件下载失败！请检查 URL/网络，或在 config.toml 中配置 headers、data、method 后重试，也可手动下载。", "en": "File download failed! Please check the URL/network or configure headers, data and method in config.toml, then download manually."},
     "[-] Download failed ({}): {}": {"zh": "[-] 下载失败 ({}): {}", "en": "[-] Download failed ({}): {}"},
-    "[*] Download progress: {}% {}": {"zh": "[*] 下载进度: {}% {}", "en": "[*] Download progress: {}% {}"},
+    "[*] Download progress: {}": {"zh": "[*] 下载进度: {}", "en": "[*] Download progress: {}"},
     # ---- 反编译/壳 ----
     "[*] Decompilation failed, trying fix_magic repair...": {"zh": "[*] 反编译失败，尝试 fix_magic 修复...", "en": "[*] Decompilation failed, trying fix_magic repair..."},
     "[*] Repair applied, retrying decompilation": {"zh": "[*] 修复完成，重试反编译", "en": "[*] Repair applied, retrying decompilation"},
@@ -119,8 +123,10 @@ _CATALOG = {
     "[*] Please restart the tool to apply changes": {"zh": "[*] 请重启工具以应用更新", "en": "[*] Please restart the tool to apply changes"},
     "[*] Tool updates available: {}": {"zh": "[*] 工具更新可用: {} 个", "en": "[*] Tool updates available: {}"},
     "[*] Sniffing: {} done, current {}": {"zh": "[*] 嗅探: 已完成 {}, 当前 {}", "en": "[*] Sniffing: {} done, current {}"},
+    # 嗅探对端地址的来源标注(值本身进报告, 不是日志): 实测连上的 IP 不带后缀,
+    # DNS 解析兜底得到的带此后缀, 双栈/CDN 轮转下两者可能不同, 报告必须可区分
+    "(DNS resolved, not measured)": {"zh": "(解析所得, 非实测)", "en": "(DNS resolved, not measured)"},
     "[+] The string searched for matching rule is: {}": {"zh": "[+] 命中规则的内容: {}", "en": "[+] Hit: {}"},
-    "[*] Log file: {}": {"zh": "[*] 日志文件: {}", "en": "[*] Log file: {}"},
     "[*] Pruned {} old log files, kept {}": {"zh": "[*] 已清理 {} 个过期日志，保留最新 {}", "en": "[*] Pruned {} old log files, kept {}"},
     "[*] Loopback capture hint: run a proxy on host, then 'adb reverse tcp:P tcp:P' for ports: {}": {"zh": "[*] 回环抓包提示: 宿主机起代理后执行 adb reverse tcp:P tcp:P, 涉及端口: {}", "en": "[*] Loopback capture hint: run a proxy on host, then 'adb reverse tcp:P tcp:P' for ports: {}"},
     "[*] Reports saved to: {}": {"zh": "[*] 报告已保存至: {}", "en": "[*] Reports saved to: {}"},
@@ -128,7 +134,6 @@ _CATALOG = {
     "[-] Some worker threads aborted, results may be incomplete (see log file)": {"zh": "[-] 部分工作线程异常退出，结果可能不完整(详见 run.log)", "en": "[-] Some worker threads aborted, results may be incomplete (see run.log)"},
     "[-] Task failed: {}": {"zh": "[-] 任务失败: {}", "en": "[-] Task failed: {}"},
     "[-] We can't detect protect": {"zh": "[-] 未识别到已知加固", "en": "[-] No known packer detected"},
-    "[*] unpacking": {"zh": "[*] 正在脱壳", "en": "[*] unpacking"},
     "[*] Install the APK": {"zh": "[*] 安装 APK", "en": "[*] Install the APK"},
     "Push Frida Server": {"zh": "推送 Frida Server", "en": "Push Frida Server"},
     "[*] Running Frida Server": {"zh": "[*] 启动 Frida Server", "en": "[*] Running Frida Server"},
@@ -137,7 +142,49 @@ _CATALOG = {
     "[-] We can't install the APP": {"zh": "[-] 无法安装应用", "en": "[-] We can't install the APP"},
     "[-] An error occurred in the unpack": {"zh": "[-] 脱壳过程出错", "en": "[-] An error occurred in the unpack"},
     "[*] Detected that the task is not local, preparing to download file......": {"zh": "[*] 检测到输入非本地路径，准备下载文件......", "en": "[*] Input is not local, preparing to download......"},
-    "[*] The filtering rules obtained by AI are as follows: %s": {"zh": "[*] AI 得到的过滤规则如下: %s", "en": "[*] The filtering rules obtained by AI are as follows: %s"},
+    # ---- 更新/脱壳/dex 直提(此前只写了调用点未登记目录, zh 下静默出英文) ----
+    "[*] No MD5 published for this release, integrity check skipped": {"zh": "[*] 发布页未提供 MD5，已跳过完整性校验", "en": "[*] No MD5 published for this release, integrity check skipped"},
+    "[-] Failed to push frida-server": {"zh": "[-] frida-server 推送失败", "en": "[-] Failed to push frida-server"},
+    "[*] dex direct strings: {} ({} strings, {} files)": {"zh": "[*] dex 字符串直提: {} ({} 条字符串, {} 个文件)", "en": "[*] dex direct strings: {} ({} strings, {} files)"},
+    # ---- update 命令出口 ----
+    "[*] All tools are up to date.": {"zh": "[*] 工具均为最新版本。", "en": "[*] All tools are up to date."},
+    "[*] Current: v{}  Latest: v{}": {"zh": "[*] 当前: v{}  最新: v{}", "en": "[*] Current: v{}  Latest: v{}"},
+    # ---- init 引导式配置(向导全部提示; 代码侧写英文模板, zh 由本目录给出) ----
+    "[*] Cancelled, nothing changed": {"zh": "[*] 已取消, 未做任何修改", "en": "[*] Cancelled, nothing changed"},
+    "Download task personal settings": {"zh": "下载任务个人配置", "en": "Download task personal settings"},
+    "AI semantic review ([ai_verify])": {"zh": "AI 语义复核([ai_verify])", "en": "AI semantic review ([ai_verify])"},
+    "Space mapping (engine settings land in V1.0.15)": {"zh": "空间测绘(引擎配置将在 V1.0.15 提供)", "en": "Space mapping (engine settings land in V1.0.15)"},
+    "HTTP method (get/post)": {"zh": "HTTP 方法(get/post)", "en": "HTTP method (get/post)"},
+    'Custom request headers (TOML inline table, e.g. { User-Agent = "x" }; Enter to skip)': {'zh': '自定义请求头(TOML 内联表, 如 { User-Agent = "x" }, 留空跳过)', 'en': 'Custom request headers (TOML inline table, e.g. { User-Agent = "x" }; Enter to skip)'},
+    'POST data (TOML inline table, e.g. { username = "u" }; Enter to skip)': {'zh': 'POST 数据(TOML 内联表, 如 { username = "u" }, 留空跳过)', 'en': 'POST data (TOML inline table, e.g. { username = "u" }; Enter to skip)'},
+    "Enable AI review (true/false)": {"zh": "启用 AI 复核(true/false)", "en": "Enable AI review (true/false)"},
+    "Request timeout in seconds": {"zh": "请求超时秒数", "en": "Request timeout in seconds"},
+    "Files per batch sent for review": {"zh": "每批送检文件数", "en": "Files per batch sent for review"},
+    "Review granularity: method (hit body only) / file (whole file)": {"zh": "送检粒度 method(仅命中方法体)/file(全文件)", "en": "Review granularity: method (hit body only) / file (whole file)"},
+    "Token limit per file": {"zh": "单文件 token 上限", "en": "Token limit per file"},
+    "workspace config not found: {} (run a scan task once to deploy the workspace)": {"zh": "workspace 配置不存在: {} (先运行一次扫描任务以部署工作区)", "en": "workspace config not found: {} (run a scan task once to deploy the workspace)"},
+    "[*] {} : no configurable items in this version, skipped": {"zh": "[*] {} : 本版本暂无可配置项, 跳过", "en": "[*] {} : no configurable items in this version, skipped"},
+    "\n===== Change summary =====": {"zh": "\n===== 变更摘要 =====", "en": "\n===== Change summary ====="},
+    "[*] No changes": {"zh": "[*] 无变更", "en": "[*] No changes"},
+    "Confirm writing to {} ? (y/n) ": {"zh": "确认写入 {} ? (y/n) ", "en": "Confirm writing to {} ? (y/n) "},
+    "{} (current {!r}, Enter keeps, q cancels): ": {"zh": "{} (现值 {!r}, 回车保留, q 取消): ", "en": "{} (current {!r}, Enter keeps, q cancels): "},
+    "[-] Invalid integer: {!r}, keeping current value": {"zh": "[-] 无效整数: {!r}, 保留现值", "en": "[-] Invalid integer: {!r}, keeping current value"},
+    "[-] Invalid TOML ({}), keeping current value": {"zh": "[-] 无效 TOML ({}), 保留现值", "en": "[-] Invalid TOML ({}), keeping current value"},
+    "[-] Invalid option, keeping current value": {"zh": "[-] 无效选项, 保留现值", "en": "[-] Invalid option, keeping current value"},
+    "[+] Written, backup: {}": {"zh": "[+] 已写入, 备份: {}", "en": "[+] Written, backup: {}"},
+    "\n----- AI provider wizard -----": {"zh": "\n----- AI provider 向导 -----", "en": "\n----- AI provider wizard -----"},
+    "local-ollama (local service detected)": {"zh": "local-ollama(已探测到本地服务)", "en": "local-ollama (local service detected)"},
+    "skip": {"zh": "skip(跳过)", "en": "skip"},
+    "Available providers:": {"zh": "可选 provider:", "en": "Available providers:"},
+    "Choose a number: ": {"zh": "选择序号: ", "en": "Choose a number: "},
+    "[-] Invalid number, skipping provider setup": {"zh": "[-] 无效序号, 跳过 provider 配置", "en": "[-] Invalid number, skipping provider setup"},
+    "api_key (supports ${ENV_VAR}; Enter for empty locally): ": {"zh": "api_key(支持 ${ENV_VAR} 写法, 本地可回车留空): ", "en": "api_key (supports ${ENV_VAR}; Enter for empty locally): "},
+    "Available models (first 10):": {"zh": "可用模型(前 10):", "en": "Available models (first 10):"},
+    "Choose a model_text number (Enter uses default {}): ": {"zh": "选择 model_text 序号(回车用默认 {}): ", "en": "Choose a model_text number (Enter uses default {}): "},
+    "Failed to fetch the model list, type model_text manually (Enter uses default): ": {"zh": "模型列表拉取失败, 手动输入 model_text(回车用默认): ", "en": "Failed to fetch the model list, type model_text manually (Enter uses default): "},
+    "[*] Testing connectivity...": {"zh": "[*] 连通性测试中...", "en": "[*] Testing connectivity..."},
+    "[+] Connectivity OK": {"zh": "[+] 连通正常", "en": "[+] Connectivity OK"},
+    "[-] Connectivity failed, writing it anyway (fix api_key/model later)": {"zh": "[-] 连通失败, 仍写入配置(可稍后修改 api_key/model)", "en": "[-] Connectivity failed, writing it anyway (fix api_key/model later)"},
 }
 
 

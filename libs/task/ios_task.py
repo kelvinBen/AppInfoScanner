@@ -24,7 +24,7 @@ class iOSTask(object):
 
     def start(self):
         file_path = self.path
-        if file_path.split(".")[-1] == 'ipa':
+        if file_path.split(".")[-1].lower() == 'ipa':
             self.__decode_ipa__(cores.output_path)
             self.__parse_plist_permissions__(cores.output_path)
             self.__scanner_file_by_ipa__(cores.output_path)
@@ -71,10 +71,19 @@ class iOSTask(object):
             return False
 
     def __shell_test__(self, macho_file, hex_hand):
+        # 逐 4 字节扫加密信息命令: 2C000000=LC_ENCRYPTION_INFO_64(0x2C, arm64),
+        # 21000000=LC_ENCRYPTION_INFO(0x21, 32 位); EOF 必须退出——已砸壳
+        # 二进制/dylib/系统工具不含该命令, 无退出条件会永久挂起
         while True:
-            magic = binascii.hexlify(macho_file.read(4)).decode().upper()
-            if magic == "2C000000":
+            head = macho_file.read(4)
+            if len(head) < 4:
+                break
+            magic = binascii.hexlify(head).decode().upper()
+            if magic in ("2C000000", "21000000"):
                 macho_file.seek(hex_hand, 0)
+                # 调用方已读走 4 字节魔数, hex_hand 恒滞后匹配位 4 字节:
+                # 从该处统一读 24 字节, 末 8 hex 恰为两种形态(0x2C 含 pad/
+                # 0x21 无 pad, cryptid 都在命令偏移 16..20)的 cryptid 字段
                 encryption_info_command = binascii.hexlify(
                     macho_file.read(24)).decode()
                 cryptid = encryption_info_command[-8:len(
@@ -114,7 +123,7 @@ class iOSTask(object):
         try:
             zip_files = zipfile.ZipFile(self.path, "r")
         except zipfile.BadZipFile:
-            cores.logp("[-] Invalid IPA file: {}".format(self.path))
+            cores.logp(cores.i18n.t("[-] Invalid IPA file: {}", self.path))
             raise Exception(cores.i18n.t(
                 "{}: it's not a valid IPA(zip) file. Please check the file integrity.",
                 self.path)) from None

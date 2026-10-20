@@ -13,10 +13,10 @@ class DownloadTask(object):
 
     def start(self, path, types):
         create_time = time.strftime("%Y%m%d%H%M%S", time.localtime())
-        if path.endswith("apk"):
+        if path.lower().endswith("apk"):
             types = "Android"
             file_name = create_time + ".apk"
-        elif path.endswith("ipa"):
+        elif path.lower().endswith("ipa"):
             types = "iOS"
             file_name = create_time + ".ipa"
         else:
@@ -41,7 +41,6 @@ class DownloadTask(object):
             thread = DownloadThreads(path, file_name, cache_path, types)
             thread.start()
             thread.join()
-            cores.logp()
             if not cores.download_flag:
                 raise Exception(
                     "File download failed! Please check the URL/network or configure headers, data and method in config.toml, then download manually.")

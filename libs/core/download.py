@@ -4,8 +4,9 @@
 # Github: https://github.com/kelvinBen/AppInfoScanner
 # Gitee: https://gitee.com/kelvin_ben/AppInfoScanner
 import os
-import requests
+import tempfile
 import threading
+import requests
 import libs.core as cores
 from requests.packages import urllib3
 from requests.adapters import HTTPAdapter
@@ -33,36 +34,48 @@ class DownloadThreads(threading.Thread):
             urllib3.disable_warnings()
 
             if cores.config.method.upper() == "POST":
+                # POST 走请求体(data=)、GET 走查询串(params=), 语义不能颠倒
                 resp = session.post(
-                    url=self.url, params=cores.config.data, headers=cores.config.headers, timeout=30)
+                    url=self.url, data=cores.config.data, headers=cores.config.headers, timeout=30)
             else:
-                resp = session.get(url=self.url, data=cores.config.data,
+                resp = session.get(url=self.url, params=cores.config.data,
                                    headers=cores.config.headers, timeout=30)
 
             if resp.status_code == requests.codes.ok:
                 if self.types == "Android" or self.types == "iOS":
                     count = 0
-                    progress_tmp = 0
-                    length = float(resp.headers['content-length'])
-                    with open(self.cache_path, "wb") as f:
+                    progress_tmp = -1
+                    # chunked 响应无 content-length, 取 0 走不定长进度, 不能放弃下载
+                    length = float(resp.headers.get('content-length') or 0)
+                    # mkstemp 暂存写完归位: 半途中断不留残文件
+                    fd, staged = tempfile.mkstemp(dir=str(cores.download_path))
+                    with os.fdopen(fd, "wb") as f:
                         for chunk in resp.iter_content(chunk_size=512):
                             if chunk:
                                 f.write(chunk)
                                 count += len(chunk)
-                                progress = int(count / length * 100)
+                                if length > 0:
+                                    progress = int(count / length * 100)
+                                    tip = "{}% {}".format(progress, "▋" * (progress // 2))
+                                else:
+                                    progress = int(count / 1024)
+                                    tip = "{}KB".format(progress)
                                 if progress != progress_tmp:
                                     progress_tmp = progress
-                                    cores.progress("[*] Download progress: {}% {}".format(
-                                        progress, "▋" * (progress // 2)))
+                                    cores.progress(cores.i18n.t(
+                                        "[*] Download progress: {}", tip))
                         f.close()
+                    os.replace(staged, self.cache_path)
                 else:
                     html = resp.text
-                    with open(self.cache_path, "w", encoding='utf-8', errors='ignore') as f:
+                    fd, staged = tempfile.mkstemp(dir=str(cores.download_path))
+                    with os.fdopen(fd, "w", encoding='utf-8') as f:
                         f.write(html)
                         f.close()
+                    os.replace(staged, self.cache_path)
                 cores.download_flag = True
         except Exception as e:
-            cores.logp("[-] Download failed ({}): {}".format(self.url, e))
+            cores.logp(cores.i18n.t("[-] Download failed ({}): {}", self.url, e))
             raise
 
     def run(self):

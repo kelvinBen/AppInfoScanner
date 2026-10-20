@@ -10,7 +10,8 @@ import subprocess
 import sys
 
 # 工具定义(scan_app/scan_web): 内部经子进程走 --agent --format json-only,
-# 安全默认(关嗅探/禁脱壳/脱敏)与退出码语义全部复用 CLI
+# 安全默认(关嗅探/禁脱壳/脱敏)与退出码语义全部复用 CLI;
+# 嗅探需调用方同时传 allow_sniffer + scope 才放行
 TOOLS = [
     {
         "name": "scan_app",
@@ -23,6 +24,10 @@ TOOLS = [
                 "task_type": {"type": "string", "enum": ["android", "ios"],
                               "description": "Platform (default: android)"},
                 "rules": {"type": "string", "description": "Optional temporary regex rule"},
+                "scope": {"type": "string",
+                                  "description": "Path to an authorized-domain list file (required for sniffing)"},
+                "allow_sniffer": {"type": "boolean",
+                                  "description": "Permit sniffing the listed domains (default: false)"},
             },
             "required": ["target"],
         },
@@ -35,6 +40,10 @@ TOOLS = [
             "properties": {
                 "target": {"type": "string", "description": "Site directory/file path or URL"},
                 "rules": {"type": "string", "description": "Optional temporary regex rule"},
+                "scope": {"type": "string",
+                                  "description": "Path to an authorized-domain list file (required for sniffing)"},
+                "allow_sniffer": {"type": "boolean",
+                                  "description": "Permit sniffing the listed domains (default: false)"},
             },
             "required": ["target"],
         },
@@ -62,6 +71,12 @@ def call_tool(name, arguments):
     else:
         cmd.append(arguments.get("task_type", "android") or "android")
     cmd += ["-i", target, "--agent", "--format", "json-only", "--timeout", "540"]
+    scope = str(arguments.get("scope", "") or "").strip()
+    if arguments.get("allow_sniffer"):
+        if not scope:
+            return {"isError": True,
+                    "content": [{"type": "text", "text": "allow_sniffer requires scope"}]}
+        cmd += ["--allow-sniffer", "--scope", scope]
     if rules:
         cmd += ["-r", rules]
     try:
@@ -85,6 +100,11 @@ def call_tool(name, arguments):
 
 # JSON-RPC 分发
 def handle(request):
+    # 合法 JSON 不一定是 dict(null/[]/"str"/数字), 先做形态防护——
+    # 否则一行畸形请求的 AttributeError 会打死整个 stdio 服务循环
+    if not isinstance(request, dict):
+        return {"jsonrpc": "2.0", "id": None,
+                "error": {"code": -32600, "message": "invalid request: not an object"}}
     method = request.get("method", "")
     req_id = request.get("id")
     if method == "initialize":
@@ -97,9 +117,14 @@ def handle(request):
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
     if method == "tools/call":
-        params = request.get("params", {})
+        params = request.get("params") or {}
+        if not isinstance(params, dict):
+            params = {}
+        arguments = params.get("arguments") or {}
+        if not isinstance(arguments, dict):
+            arguments = {}
         return {"jsonrpc": "2.0", "id": req_id, "result": call_tool(
-            params.get("name", ""), params.get("arguments", {}))}
+            params.get("name", ""), arguments)}
     if req_id is not None:
         return {"jsonrpc": "2.0", "id": req_id,
                 "error": {"code": -32601, "message": "method not found: " + method}}
@@ -118,7 +143,11 @@ def serve(stdin=None, stdout=None):
             request = json.loads(line)
         except ValueError:
             continue
-        response = handle(request)
+        try:
+            response = handle(request)
+        except Exception as e:  # 单条请求异常不终止服务循环
+            response = {"jsonrpc": "2.0", "id": None,
+                        "error": {"code": -32603, "message": "internal error: {}".format(e)}}
         if response is not None:
             stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
             stdout.flush()

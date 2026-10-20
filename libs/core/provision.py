@@ -3,12 +3,9 @@
 # Author: kelvinBen (微信/WeChat: bromomo )
 # Github: https://github.com/kelvinBen/AppInfoScanner
 # Gitee: https://gitee.com/kelvin_ben/AppInfoScanner
-# AppInfoScanner 工具链自动供给(macOS/Linux)：
-#   - Java(apktool/baksmali 的运行时) : brew/apt/dnf/yum/pacman/zypper
-#   - adb(脱壳/端口转发)             : 同上；Windows 走仓库自带 unpacker/adb.exe
-#   - frida CLI                       : 当前解释器 pip 安装(含 PEP668 回退)
-# apktool.jar/baksmali.jar 随工作区部署，无需安装；strings 为系统自带。
-# 所有安装命令以参数列表执行并写入 run.log；Linux 下 sudo 需要终端交互输密。
+# AppInfoScanner 工具链自动供给(macOS/Linux): Java/adb 经 brew/apt/dnf/yum/pacman/zypper,
+# frida 经当前解释器 pip; Windows 走自带 unpacker。安装命令以参数列表执行并写 run.log,
+# Linux 下 sudo 需终端交互输密。apktool/baksmali 随工作区部署, strings 系统自带。
 import os
 import sys
 import shutil
@@ -119,21 +116,71 @@ def pinned_frida_requirements():
     return pinned
 
 
-# frida CLI 与 frida-dexdump 均存在返回 True; 缺失则按锁定版本安装
+# 已装发行版本读取(只用于把版本漂移说出来, 不参与放行判定)
+def installed_version(dist):
+    try:
+        from importlib.metadata import version
+    except ImportError:
+        return ""
+    try:
+        return version(dist)
+    except Exception:
+        # PackageNotFoundError / 元数据损坏 / 只装了 CLI 没装发行包: 无版本可报
+        return ""
+
+
+# pin 串形如 "frida==17.18.0", 解析失败(回退裸包名)时按"无 pin"处理
+def _pin_map(pinned):
+    out = {}
+    for spec in pinned:
+        name, _, ver = spec.partition("==")
+        if ver:
+            out[name] = ver
+    return out
+
+
+# frida CLI 与 frida-dexdump 均存在返回 True; 缺失则按 pin 补装。两条不变量:
+#   1) 存在即放行、绝不覆盖——版本不符只报漂移。pip --user 落的用户站点目录在 sys.path 上
+#      先于解释器自带 site-packages, 一次自动安装就把用户验证过的 frida 静默遮蔽掉;
+#      设备端 frida-server 本以 python 侧 core 为基准, 漂移不等于不可用;
+#   2) 只补缺的那件——整批升级是维护者改 pin 的动作, 不是运行时的职责。
+# APPINFO_SKIP_FRIDA_INSTALL: 置位即不装, 只打印待执行命令(受管环境的显式闸)。
 def ensure_frida():
     import importlib.util
     import libs.core as cores
     # 先查Python模块(find_spec), 再查PATH CLI; venv部署时CLI可能不在PATH
     frida_ok = importlib.util.find_spec("frida") is not None or bool(shutil.which("frida"))
     dexdump_ok = importlib.util.find_spec("frida_dexdump") is not None or bool(shutil.which("frida-dexdump"))
+    pins = pinned_frida_requirements()
     if frida_ok and dexdump_ok:
+        pin_map = _pin_map(pins)
+        drift = []
+        for dist in _FRIDA_PKGS:
+            got = installed_version(dist)
+            if pin_map.get(dist) and got and got != pin_map[dist]:
+                drift.append("{}={} (pinned {})".format(dist, got, pin_map[dist]))
+        if drift:
+            cores.logp(cores.i18n.t("[!] frida version drift vs pinned set: {} (left untouched)", "; ".join(drift)))
         return True
-    targets = pinned_frida_requirements()
+    need = []
+    if not frida_ok:
+        # frida CLI 由 frida-tools 提供, 两者一起补
+        need.extend(["frida", "frida-tools"])
+    if not dexdump_ok:
+        need.append("frida-dexdump")
+    targets = [spec for spec in pins if spec.partition("==")[0] in need]
+    if os.environ.get("APPINFO_SKIP_FRIDA_INSTALL"):
+        # 打完整命令而不是包名列表: 关掉自动安装的人必须能直接复制粘贴执行
+        cores.logp(cores.i18n.t("[*] {} missing but auto-install is disabled by APPINFO_SKIP_FRIDA_INSTALL; install manually: {}", ", ".join(need), " ".join([sys.executable, "-m", "pip", "install"] + targets)))
+        return False
     bases = [
         [sys.executable, "-m", "pip", "install", "--user"] + targets,
         [sys.executable, "-m", "pip", "install", "--break-system-packages"] + targets,
     ]
-    cores.logp(cores.i18n.t("[*] frida not found, auto-installing via pip..."))
+    # 文案如实指名缺的是哪件(旧文案一律说"未找到 frida", 只缺 dexdump 时也骗人),
+    # 并把落点解释器打出来——--user 会遮蔽该解释器自带的同名包, 用户要能看见
+    cores.logp(cores.i18n.t("[*] {} not found, auto-installing via pip...", ", ".join(need)))
+    cores.logp(cores.i18n.t("[*] pip install target interpreter: {}", sys.executable))
     for cmd in bases:
         cores.logf("[CMD] " + " ".join(cmd))
         if subprocess.call(cmd) == 0:
@@ -149,7 +196,8 @@ def ensure_frida():
             if frida_ok and dexdump_ok:
                 cores.logp(cores.i18n.t("[+] frida installed successfully"))
                 return True
-    cores.logp(cores.i18n.t("[-] frida auto-install failed, run: python3 -m pip install frida-tools"))
+    # 指引给出本次真正要装的锁定项(旧文案硬编码 frida-tools, 只缺 dexdump 时指错路)
+    cores.logp(cores.i18n.t("[-] frida auto-install failed, run: {}", " ".join([sys.executable, "-m", "pip", "install"] + targets)))
     return False
 
 
@@ -219,10 +267,15 @@ def ensure_frida_server(device_abi, adb_path="adb"):
         return None
 
     hexl_name = "hexl-server-arm64" if arch == "arm64" else "hexl-server-arm32"
+    # 工作区部署在非 Windows 会 ignore unpacker 目录, 仓库自带的 hexl-server
+    # 是 macOS/Linux 唯一的零联网来源, 必须进候选(否则每次都走联网下载);
+    # script_root_dir 兜底口径与 pinned_frida_requirements 一致
     candidates = [
         os.path.join(cores.default_out_root, "tools", "frida",
                      "frida-server-{}-android-{}".format(core, arch)),
         os.path.join(cores.default_out_root, "tools", "unpacker", hexl_name),
+        os.path.join(str(getattr(cores, "script_root_dir", "") or os.getcwd()),
+                     "tools", "unpacker", hexl_name),
     ]
     for path in candidates:
         if os.path.isfile(path):
@@ -241,10 +294,14 @@ def ensure_frida_server(device_abi, adb_path="adb"):
     try:
         os.makedirs(target_dir, exist_ok=True)
         cores.logf("[CMD] download " + url)
-        with urllib.request.urlopen(url, timeout=120) as resp:
+        from libs.core import updater
+        with updater.safe_urlopen(url, timeout=120) as resp:
             compressed = resp.read()
-        with open(target, "wb") as f:
+        import tempfile
+        fd, staged = tempfile.mkstemp(dir=target_dir)
+        with os.fdopen(fd, "wb") as f:
             f.write(lzma.decompress(compressed))
+        os.replace(staged, target)
         os.chmod(target, 0o755)
         cores.logp(cores.i18n.t("[+] frida-server {} downloaded for {}", core, arch))
         return target

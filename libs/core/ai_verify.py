@@ -266,11 +266,11 @@ def collect_targets(result_dict):
 
 
 # 送检粒度提取: method=命中值邻近方法体(smali 感知 .method 边界, 其余回退窗口);
-# file=全文件按 max_file_tokens 上限截断(约 3 字符/token 估算)
+# file=全文件按 max_chars 上限截断(token->char 换算已由调用方完成, 勿再乘)
 def extract_regions(file_path, values, granularity, max_chars):
     try:
         with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-            content = f.read(max_chars * 3)
+            content = f.read(max_chars)
     except OSError:
         return ""
     if granularity == "file":
@@ -286,7 +286,7 @@ def extract_regions(file_path, values, granularity, max_chars):
         end = end if end >= 0 else min(len(content), pos + 800)
         regions.append((start, end))
     if not regions:
-        return content[:max_chars * 3]
+        return content[:max_chars]
     regions.sort()
     merged = [list(regions[0])]
     for s, e in regions[1:]:

@@ -5,7 +5,9 @@
 # Gitee: https://gitee.com/kelvin_ben/AppInfoScanner
 import os
 import time
+import copy
 import shutil
+import tempfile
 import types
 import tomllib
 import platform
@@ -126,12 +128,34 @@ logger = None
 _LEVEL_BY_PREFIX = (("[!]", "WARNING"), ("[-]", "WARNING"), ("[+]", "DEBUG"))
 
 
+# 工作区文本落盘: mkstemp 原子替换(部署/迁移途中失败不会留半写的 config/rules)
+def write_text_atomic(path, text):
+    target = os.path.abspath(path)
+    # 已存在文件沿用原权限位: 用户把工作区 config.toml 收紧到 0600(可能把 api_key
+    # 内联而不是写 ${ENV_VAR})时, 原子重写不得把它放宽回 0644;
+    # 新建文件用 0644(mkstemp 默认 0600, 与旧 open() 时代的默认可见性对齐)
+    try:
+        mode = os.stat(target).st_mode & 0o7777
+    except OSError:
+        mode = 0o644
+    fd, staged = tempfile.mkstemp(dir=os.path.dirname(target))
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(staged, mode)
+    os.replace(staged, path)
+
+
 def init_logger(log_path):
     """在结果目录建立 run.log(DEBUG 全量)，控制台输出不受影响。"""
     global logger
     logger = _logging.getLogger("AppInfoScanner")
     logger.setLevel(_logging.DEBUG)
     logger.propagate = False
+    # 同进程多任务复用同名 logger: 先摘除旧 FileHandler, 否则句柄泄漏且
+    # 新任务的日志会重复写进前一个任务的 run.log
+    for old_handler in list(logger.handlers):
+        logger.removeHandler(old_handler)
+        old_handler.close()
     handler = _logging.FileHandler(log_path, mode="w", encoding="utf-8")
     handler.setLevel(_logging.DEBUG)
     handler.setFormatter(_logging.Formatter(
@@ -379,8 +403,8 @@ class Bootstrapper(object):
         logp(i18n.t("[*] Result directory: {}", result_dir))
         logp(i18n.t("[*] Log file: {}", log_file_path))
         from libs.core import updater
-        logf("[*] AppInfoScanner v{} start: {} {}".format(
-            updater.APP_VERSION, platform.system(), _sys.version.split()[0]))
+        logf(i18n.t("[*] AppInfoScanner v{} start: {} {}",
+                    updater.APP_VERSION, platform.system(), _sys.version.split()[0]))
 
         self.__deploy_workspace__(script_root_dir, default_out_root)
 
@@ -401,13 +425,15 @@ class Bootstrapper(object):
             if os.path.exists(legacy_py):
                 try:
                     legacy = default_config.load_legacy_config(legacy_py)
-                    with open(workspace_toml, "w", encoding="utf-8") as f:
-                        f.write("# 由旧版工作区 config.py 迁移生成，原文件保留为 config.py.bak\n")
-                        f.write(default_config.dump_config(legacy))
+                    write_text_atomic(
+                        workspace_toml,
+                        "# 由旧版工作区 config.py 迁移生成，原文件保留为 config.py.bak\n"
+                        + default_config.dump_config(legacy))
                     os.rename(legacy_py, legacy_py + ".bak")
-                    logp("[*] Migrated workspace config: config.py -> {} (原文件保留为 config.py.bak)".format(workspace_toml))
+                    logp(i18n.t("[*] Migrated workspace config: config.py -> {} (backup kept as config.py.bak)",
+                               workspace_toml))
                 except Exception as e:
-                    logp("[-] Migrate legacy config failed ({}), deploy default config.toml".format(e))
+                    logp(i18n.t("[-] Migrate legacy config failed ({}), deploy default config.toml", e))
                     self.__write_default_toml__(workspace_toml)
             else:
                 self.__write_default_toml__(workspace_toml)
@@ -427,7 +453,16 @@ class Bootstrapper(object):
         try:
             with open(workspace_toml, "rb") as f:
                 parsed = tomllib.load(f)
+            # config.toml 自有键快照: 迁移回写只回写这些, 避免把 rules.toml 的
+            # 托管规则(含 __removed__)抄进个人配置——个人配置同键优先级更高,
+            # 抄过去等于让这部分规则从此不随版本更新
+            own_keys = set(parsed)
+            # dict 键还要快照内容: rules 并入({**rules, **own})会把 rules 侧独有
+            # 子键混进 parsed[key], 回写时须滤掉(否则同键覆写通道下 rules 子键被冻结)
+            own_snapshot = {k: copy.deepcopy(v) if isinstance(v, dict) else v
+                            for k, v in parsed.items()}
             # rules.toml 规则库并入: 个人配置(config.toml)同键优先
+            rules_parsed = {}
             if os.path.exists(workspace_rules):
                 with open(workspace_rules, "rb") as f:
                     rules_parsed = tomllib.load(f)
@@ -442,28 +477,46 @@ class Bootstrapper(object):
                 logp(i18n.t("[*] Config v{} -> v{} migrating...", cfg_ver, default_config.CONFIG_VERSION))
                 parsed, changed = default_config.migrate_config(parsed, cfg_ver)
                 if changed:
-                    # 有迁移变更时回写 config.toml(保留用户自定义 + 更新版本号)
-                    parsed.pop("config_version", None)  # dump_config 会自动写
-                    with open(workspace_toml, "w", encoding="utf-8") as f:
-                        f.write(default_config.dump_config(parsed))
-                    logp("[+] Config migrated to v{}".format(default_config.CONFIG_VERSION))
+                    # 有迁移变更时回写 config.toml(保留用户自定义 + 更新版本号)。dict 子键
+                    # 判据是「不是 rules 侧带进来的」而非「在快照里」——迁移改名/新增的自有
+                    # 子键仍要落盘; 全被滤掉时不收键, 避免写出裸空表小节。
+                    own = {}
+                    for k in own_keys:
+                        if k == "config_version":
+                            continue
+                        current = parsed.get(k)
+                        snap = own_snapshot.get(k)
+                        if isinstance(current, dict) and isinstance(snap, dict):
+                            kept = {sk: sv for sk, sv in current.items()
+                                    if sk in snap or sk not in (rules_parsed.get(k) or {})}
+                            if kept:
+                                own[k] = kept
+                        elif k in parsed:
+                            own[k] = current
+                    write_text_atomic(workspace_toml, default_config.dump_config(own))
+                    logp(i18n.t("[+] Config migrated to v{}", default_config.CONFIG_VERSION))
                 else:
                     # 无迁移函数也更新版本号(仅深合并, 不回写文件)
-                    logp("[*] Config is compatible, no migration needed")
+                    logp(i18n.t("[*] Config is compatible, no migration needed"))
             merged = default_config.merge_over_defaults(parsed)
+            # __removed__ 影子表把键名或元素原文写错时会静默失效, 显式提示
+            for key, item, reason in default_config.unresolved_removals(parsed, merged):
+                if reason == "unknown_key":
+                    logp(i18n.t("[-] __removed__ target not rule-managed: {}", key))
+                else:
+                    logp(i18n.t(
+                        "[-] __removed__ item not found (copy the exact text): {} = {}", key, item))
         except Exception as e:
-            logp("[-] Load workspace config failed ({}), fallback to built-in config".format(e))
+            logp(i18n.t("[-] Load workspace config failed ({}), fallback to built-in config", e))
             merged = default_config.merge_over_defaults({})
         config = types.SimpleNamespace(**merged)
 
     def __write_default_toml__(self, workspace_toml):
         # 双文件默认部署: config.toml(个人配置) + rules.toml(规则库)
-        with open(workspace_toml, "w", encoding="utf-8") as f:
-            f.write(default_config.generate_config_toml())
+        write_text_atomic(workspace_toml, default_config.generate_config_toml())
         rules_path = os.path.join(os.path.dirname(workspace_toml), "rules.toml")
         if not os.path.exists(rules_path):
-            with open(rules_path, "w", encoding="utf-8") as f:
-                f.write(default_config.generate_rules_toml())
+            write_text_atomic(rules_path, default_config.generate_rules_toml())
             logp(i18n.t("[*] Deploy rules to workspace: {}", rules_path))
         logp(i18n.t("[*] Deploy config to workspace: {}", workspace_toml))
 
@@ -477,24 +530,24 @@ class Bootstrapper(object):
             if rules:
                 backup = workspace_toml + ".bak." + time.strftime("%Y%m%d%H%M%S")
                 shutil.copy2(workspace_toml, backup)
-                with open(workspace_rules, "w", encoding="utf-8") as f:
-                    f.write("# 检测规则库(工具托管, 16-3 自动更新目标); 允许手改, 同键优先级低于 config.toml\n")
-                    f.write(default_config.dump_config(rules))
+                write_text_atomic(
+                    workspace_rules,
+                    "# 检测规则库(工具托管, 16-3 自动更新目标); 允许手改, 同键优先级低于 config.toml\n"
+                    + default_config.dump_config(rules))
                 parsed.pop("config_version", None)
-                with open(workspace_toml, "w", encoding="utf-8") as f:
-                    f.write(default_config.dump_config(personal))
+                write_text_atomic(workspace_toml, default_config.dump_config(personal))
                 logp(i18n.t(
                     "[*] Split rules {} keys -> rules.toml (config backup: {})",
                     len(rules), os.path.basename(backup)))
             else:
-                with open(workspace_rules, "w", encoding="utf-8") as f:
-                    f.write("# 检测规则库(工具托管, 16-3 自动更新目标); 允许手改, 同键优先级低于 config.toml\n")
-                    f.write(default_config.generate_rules_toml())
+                write_text_atomic(
+                    workspace_rules,
+                    "# 检测规则库(工具托管, 16-3 自动更新目标); 允许手改, 同键优先级低于 config.toml\n"
+                    + default_config.generate_rules_toml())
                 logp(i18n.t("[*] Deploy rules to workspace: {}", workspace_rules))
         except Exception as e:
             logp("[-] Split rules failed ({}), deploy default rules.toml".format(e))
-            with open(workspace_rules, "w", encoding="utf-8") as f:
-                f.write(default_config.generate_rules_toml())
+            write_text_atomic(workspace_rules, default_config.generate_rules_toml())
 
     def __removed_dirs_cmd__(self, output_path):
         files = os.listdir(output_path)

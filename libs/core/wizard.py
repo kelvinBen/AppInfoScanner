@@ -29,21 +29,22 @@ CLOUD_TEMPLATES = {
 }
 LOCAL_OLLAMA = {"kind": "openai_compatible", "base_url": "http://127.0.0.1:11434/v1"}
 
-# 非规则层配置项注册表: (键路径, 中文说明, 输入类型 text|bool|int|choice)
+# 非规则层配置项注册表: (键路径, 说明模板(i18n 目录键), 输入类型 text|bool|int|choice|toml)
+# 说明一律写英文模板并进 i18n 目录(与 logp 出口同约定), zh 用户拿到中文提示
 REGISTRY = [
-    ("download", "下载任务个人配置", [
-        ("method", "HTTP 方法(get/post)", "choice:get,post"),
-        ("headers", "自定义请求头(TOML 字符串, 留空跳过)", "text"),
-        ("data", "POST 数据(TOML 字符串, 留空跳过)", "text"),
+    ("download", "Download task personal settings", [
+        ("method", "HTTP method (get/post)", "choice:get,post"),
+        ("headers", 'Custom request headers (TOML inline table, e.g. { User-Agent = "x" }; Enter to skip)', "toml"),
+        ("data", 'POST data (TOML inline table, e.g. { username = "u" }; Enter to skip)', "toml"),
     ]),
-    ("ai", "AI 语义复核([ai_verify])", [
-        ("ai_verify.enabled", "启用 AI 复核(true/false)", "bool"),
-        ("ai_verify.timeout", "请求超时秒数", "int"),
-        ("ai_verify.batch_size", "每批送检文件数", "int"),
-        ("ai_verify.granularity", "送检粒度 method(仅命中方法体)/file(全文件)", "choice:method,file"),
-        ("ai_verify.max_file_tokens", "单文件 token 上限", "int"),
+    ("ai", "AI semantic review ([ai_verify])", [
+        ("ai_verify.enabled", "Enable AI review (true/false)", "bool"),
+        ("ai_verify.timeout", "Request timeout in seconds", "int"),
+        ("ai_verify.batch_size", "Files per batch sent for review", "int"),
+        ("ai_verify.granularity", "Review granularity: method (hit body only) / file (whole file)", "choice:method,file"),
+        ("ai_verify.max_file_tokens", "Token limit per file", "int"),
     ]),
-    ("space", "空间测绘(引擎配置将在 V1.0.15 提供)", None),
+    ("space", "Space mapping (engine settings land in V1.0.15)", None),
 ]
 
 
@@ -53,6 +54,7 @@ class Cancel(Exception):
 
 
 # 提问器: 生产用 input, 测试注入应答序列
+# 提示词随 input() 同流下发(不与 logp 的 stderr 切流混排), 文案本身已在调用点翻译
 def _stdin_ask(prompt, default=None):
     try:
         tip = "[{}] ".format(default) if default is not None else "[] "
@@ -71,10 +73,13 @@ def run(section="all", config_path=None, ask=None):
         str(getattr(cores, "default_out_root", os.path.expanduser("~/Documents/AppInfoScanner"))),
         "config.toml")
     if not os.path.exists(path):
-        raise OSError("workspace config not found: {} (先运行一次扫描任务以部署工作区)".format(path))
+        raise OSError(cores.i18n.t("workspace config not found: {} (run a scan task once to deploy the workspace)", path))
     import tomllib
     with open(path, "rb") as f:
         parsed = tomllib.load(f)
+    # config.toml 里手写的删除影子表: 不属个人键(merge 后不在 cfg 里),
+    # 但直接丢弃会让用户的显式删除静默失效, 写回时原样保留
+    own_removed = parsed.get(dc.REMOVED_KEY)
     # rules.toml 规则库并入展示(个人配置同键优先)
     rules_path = os.path.join(os.path.dirname(path), "rules.toml")
     if os.path.exists(rules_path):
@@ -91,9 +96,10 @@ def run(section="all", config_path=None, ask=None):
         if section not in ("all", sec_name):
             continue
         if items is None:
-            print("[*] {} : 本版本暂无可配置项, 跳过".format(sec_desc))
+            cores.logp(cores.i18n.t("[*] {} : no configurable items in this version, skipped",
+                                    cores.i18n.t(sec_desc)))
             continue
-        print("\n===== {} ({}) =====".format(sec_desc, sec_name))
+        cores.logp("\n===== {} ({}) =====".format(cores.i18n.t(sec_desc), sec_name))
         for key_path, desc, kind in items:
             new_value = _ask_value(cfg, key_path, desc, kind, ask)
             if new_value is not None:
@@ -106,27 +112,39 @@ def run(section="all", config_path=None, ask=None):
                 cfg.setdefault("ai_verify", {}).setdefault("provider", {})[name] = fields
                 changed.append("ai_verify.provider.{} = {{...}}".format(name))
     if not changed:
-        print("[*] 无变更")
+        cores.logp(cores.i18n.t("[*] No changes"))
         return changed
-    print("\n===== 变更摘要 =====")
+    cores.logp(cores.i18n.t("\n===== Change summary ====="))
     for c in changed:
-        print("  " + c)
-    if ask("确认写入 {} ? (y/n) ".format(path), "y").lower() not in ("y", "yes"):
+        cores.logp("  " + c)
+    # 回车=接受默认 y: 提示词带 [y], 回车返回 "" 旧逻辑会误判为取消丢弃全部改动
+    answer = ask(cores.i18n.t("Confirm writing to {} ? (y/n) ", path), "y").strip().lower()
+    if answer not in ("", "y", "yes"):
         raise Cancel()
-    backup = "{}.bak.{}".format(path, time.strftime("%Y%m%d%H%M%S"))
+    stamp = time.strftime("%Y%m%d%H%M%S")
+    backup = "{}.bak.{}".format(path, stamp)
+    # 秒级同名会让同一秒内的第二次运行覆盖前一份备份——写回前的备份是唯一回滚点,
+    # 撞名就顺延后缀(实测连跑两次 init 只留下 1 个 .bak)
+    n = 1
+    while os.path.exists(backup):
+        backup = "{}.bak.{}.{}".format(path, stamp, n)
+        n += 1
     shutil.copy2(path, backup)
-    # 只写个人配置键: 规则键(rules.toml 托管)不落 config.toml
+    # 只写个人配置键: 规则键(rules.toml 托管)不落 config.toml;
+    # 原子写: 写回途中失败不留半份配置
     _, personal = dc.split_config(cfg)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(dc.dump_config(personal))
-    print("[+] 已写入, 备份: {}".format(backup))
+    if own_removed is not None:
+        personal[dc.REMOVED_KEY] = own_removed
+    cores.write_text_atomic(path, dc.dump_config(personal))
+    cores.logp(cores.i18n.t("[+] Written, backup: {}", backup))
     return changed
 
 
 # 单键提问: 回车保留现值; 返回 None 表示未改
 def _ask_value(cfg, key_path, desc, kind, ask):
     current = _get_path(cfg, key_path)
-    raw = ask("{} (现值 {!r}, 回车保留, q 取消): ".format(desc, current))
+    raw = ask(cores.i18n.t("{} (current {!r}, Enter keeps, q cancels): ",
+                           cores.i18n.t(desc), current))
     if raw.lower() == "q":
         raise Cancel()
     if raw == "":
@@ -134,11 +152,25 @@ def _ask_value(cfg, key_path, desc, kind, ask):
     if kind == "bool":
         return raw.lower() in ("true", "1", "yes", "y")
     if kind == "int":
-        return int(raw)
+        # 非数字输入不崩向导, 保留现值
+        try:
+            return int(raw)
+        except ValueError:
+            cores.logp(cores.i18n.t("[-] Invalid integer: {!r}, keeping current value", raw))
+            return None
+    if kind == "toml":
+        # headers/data 必须落成表: 原始字符串写回会把 dict 覆盖成 str,
+        # download 阶段 requests 收到 str headers 直接 AttributeError
+        import tomllib
+        try:
+            return tomllib.loads("v = " + raw).get("v")
+        except Exception as e:
+            cores.logp(cores.i18n.t("[-] Invalid TOML ({}), keeping current value", e))
+            return None
     if kind.startswith("choice:"):
         options = kind.split(":", 1)[1].split(",")
         if raw not in options:
-            print("[-] 无效选项, 保留现值")
+            cores.logp(cores.i18n.t("[-] Invalid option, keeping current value"))
             return None
         return raw
     return raw
@@ -146,60 +178,77 @@ def _ask_value(cfg, key_path, desc, kind, ask):
 
 # AI provider 向导: 探测本地 Ollama -> 云模板 -> key(${ENV} 支持) -> 拉模型 -> 连通测试
 def _wizard_provider(ask):
-    print("\n----- AI provider 向导 -----")
+    cores.logp(cores.i18n.t("\n----- AI provider wizard -----"))
     local_up = _probe_local_ollama()
+    # (标识, 展示文本): 选择逻辑只认标识, 展示文本才走翻译——
+    # 旧实现用 startswith("skip") 判分支, 译文一改判据就失效
     options = []
     if local_up:
-        options.append("local-ollama(已探测到本地服务)")
-    options.extend("{}({})".format(k, v["base_url"]) for k, v in CLOUD_TEMPLATES.items())
-    options.append("skip(跳过)")
-    print("可选 provider:")
-    for i, opt in enumerate(options, 1):
-        print("  {}. {}".format(i, opt))
-    pick = ask("选择序号: ")
+        options.append(("local-ollama", cores.i18n.t("local-ollama (local service detected)")))
+    options.extend((k, "{} ({})".format(k, v["base_url"])) for k, v in CLOUD_TEMPLATES.items())
+    options.append(("skip", cores.i18n.t("skip")))
+    cores.logp(cores.i18n.t("Available providers:"))
+    for i, (_, label) in enumerate(options, 1):
+        cores.logp("  {}. {}".format(i, label))
+    pick = ask(cores.i18n.t("Choose a number: "))
     if pick.lower() == "q":
         raise Cancel()
     try:
-        chosen = options[int(pick) - 1]
+        name = options[int(pick) - 1][0]
     except (ValueError, IndexError):
-        print("[-] 无效序号, 跳过 provider 配置")
+        cores.logp(cores.i18n.t("[-] Invalid number, skipping provider setup"))
         return None
-    if chosen.startswith("skip"):
+    if name == "skip":
         return None
-    if chosen.startswith("local-ollama"):
-        name, fields = "local-ollama", dict(LOCAL_OLLAMA)
-    else:
-        vendor = chosen.split("(")[0]
-        name, fields = vendor, dict(CLOUD_TEMPLATES[vendor])
-    raw_key = ask("api_key(支持 ${ENV_VAR} 写法, 本地可回车留空): ")
+    fields = dict(LOCAL_OLLAMA if name == "local-ollama" else CLOUD_TEMPLATES[name])
+    raw_key = ask(cores.i18n.t("api_key (supports ${ENV_VAR}; Enter for empty locally): "))
     if raw_key.lower() == "q":
         raise Cancel()
     fields["api_key"] = raw_key
     models = _fetch_models(fields)
     if models:
-        print("可用模型(前 10):")
+        cores.logp(cores.i18n.t("Available models (first 10):"))
         for i, m in enumerate(models[:10], 1):
-            print("  {}. {}".format(i, m))
-        pick_m = ask("选择 model_text 序号(回车用默认 {}): ".format(fields.get("model_text", "")))
+            cores.logp("  {}. {}".format(i, m))
+        pick_m = ask(cores.i18n.t("Choose a model_text number (Enter uses default {}): ",
+                                  fields.get("model_text", "")))
         if pick_m.isdigit() and 1 <= int(pick_m) <= min(10, len(models)):
             fields["model_text"] = models[int(pick_m) - 1]
     else:
-        manual = ask("模型列表拉取失败, 手动输入 model_text(回车用默认): ")
+        manual = ask(cores.i18n.t("Failed to fetch the model list, type model_text manually (Enter uses default): "))
         if manual:
             fields["model_text"] = manual
     fields.setdefault("model_text", "")
-    print("[*] 连通性测试中...")
+    cores.logp(cores.i18n.t("[*] Testing connectivity..."))
     if ai_verify.healthy(fields):
-        print("[+] 连通正常")
+        cores.logp(cores.i18n.t("[+] Connectivity OK"))
         return name, fields
-    print("[-] 连通失败, 仍写入配置(可稍后修改 api_key/model)")
+    cores.logp(cores.i18n.t("[-] Connectivity failed, writing it anyway (fix api_key/model later)"))
     return name, fields
+
+
+# 探测/拉模型的出口边界: 仅 http(s); 本地服务(127.0.0.1/localhost 的 Ollama
+# 探测)放行, 云端(用户配置或云厂商模板的 base_url)要求 https
+def _guard_probe_url(url, allow_local=True):
+    from urllib.parse import urlparse
+    parsed = urlparse(str(url))
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or not host:
+        raise OSError("blocked non-http(s) probe url: {}".format(url))
+    if host in ("127.0.0.1", "localhost", "::1"):
+        if not allow_local:
+            raise OSError("local probe not allowed: {}".format(url))
+        return
+    if parsed.scheme != "https":
+        raise OSError("cloud probe must be https: {}".format(url))
 
 
 # 探测本地 Ollama(短超时, 失败即视为无)
 def _probe_local_ollama():
     try:
-        resp = requests.get(LOCAL_OLLAMA["base_url"] + "/models", timeout=2)
+        url = LOCAL_OLLAMA["base_url"] + "/models"
+        _guard_probe_url(url)
+        resp = requests.get(url, timeout=2)
         return resp.status_code == 200
     except Exception:
         return False
@@ -208,12 +257,13 @@ def _probe_local_ollama():
 # 拉取 /models 模型列表(失败返回 [])
 def _fetch_models(fields):
     try:
+        url = fields["base_url"].rstrip("/") + "/models"
+        _guard_probe_url(url)
         headers = {}
         key = ai_verify.expand_env(fields.get("api_key", "")).strip()
         if key:
             headers["Authorization"] = "Bearer " + key
-        resp = requests.get(fields["base_url"].rstrip("/") + "/models",
-                            headers=headers, timeout=8)
+        resp = requests.get(url, headers=headers, timeout=8)
         if resp.status_code != 200:
             return []
         return [m.get("id", "") for m in resp.json().get("data", []) if m.get("id")]

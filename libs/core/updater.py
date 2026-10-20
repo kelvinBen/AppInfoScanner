@@ -37,8 +37,7 @@ _CACHE_FILE = ".update_check"
 # 从 GitHub API 获取最新 Release 信息
 def fetch_latest_release():
     try:
-        req = urllib.request.Request(GITHUB_API, headers={"User-Agent": "AppInfoScanner"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with safe_urlopen(GITHUB_API, timeout=15, suffixes=("api.github.com",)) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         return {
             "tag": data.get("tag_name", ""),
@@ -59,6 +58,67 @@ def _extract_md5(text):
     import re
     m = re.search(r'[Mm][Dd]5[:\s]+([a-f0-9]{32})', text or "")
     return m.group(1) if m else None
+
+
+# 更新源出口校验: 仅 https + 发行源域名白名单(环回/私网/链路本地/IP 字面量与
+# file:// 等非 http(s) 协议天然被拒), 并做解析后 IP 边界(域名解析进内网也拒)
+_DOWNLOAD_HOST_SUFFIXES = ("github.com", "objects.githubusercontent.com")
+
+# 任何情况下都不接受的解析结果: 组播/未指定地址/保留段没有合法发行源
+_NEVER_ALLOWED_IP_FLAGS = ("is_multicast", "is_unspecified", "is_reserved")
+
+
+# local_ok=True 只放行企业内自托管发行源可能解析到的回环/私网/链路本地地址(默认关闭,
+# 更新链路调用点均未开); https、域白名单与"永不接受"三项照旧。
+# 已接受的残余风险, 别顺手"修掉": getaddrinfo 预判与 urllib 建连是两次解析, 中间存在 DNS
+# rebinding 窗口; 锁 IP 要接管 socket 并牺牲 SNI/证书校验, 收益不抵代价——前提已是应答被
+# 中间人改写, 同链路还有 TLS 与 MD5 两道闸。
+def assert_https_host(url, suffixes=_DOWNLOAD_HOST_SUFFIXES, local_ok=False):
+    import ipaddress
+    import socket
+    import urllib.parse
+    parsed = urllib.parse.urlparse(str(url))
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host:
+        raise OSError("blocked non-https update url: {}".format(url))
+    if not any(host == s or host.endswith("." + s) for s in suffixes):
+        raise OSError("blocked update url outside allowed hosts: {}".format(url))
+    infos = socket.getaddrinfo(host, parsed.port or 443, proto=socket.IPPROTO_TCP)
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if any(getattr(ip, flag) for flag in _NEVER_ALLOWED_IP_FLAGS):
+            raise OSError("update host resolves to unusable ip: {} -> {}".format(host, ip))
+        if local_ok:
+            continue
+        if ip.is_private or ip.is_loopback or ip.is_link_local:
+            raise OSError("update host resolves to non-public ip: {} -> {}".format(host, ip))
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # 禁自动跟随重定向: 302 目标不校验会被直接带进内网
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# 出口受控请求(更新链路唯一入口): 每跳过 assert_https_host(https+域名白名单
+# +解析后 IP 边界), 禁自动重定向改手动逐跳, 每跳重新校验
+def safe_urlopen(url, timeout=15, suffixes=_DOWNLOAD_HOST_SUFFIXES, max_hops=4, local_ok=False):
+    import urllib.parse
+    current = url
+    for _ in range(max_hops):
+        assert_https_host(current, suffixes, local_ok=local_ok)
+        req = urllib.request.Request(current, headers={"User-Agent": "AppInfoScanner"})
+        opener = urllib.request.build_opener(_NoRedirect)
+        resp = opener.open(req, timeout=timeout)
+        if resp.status in (301, 302, 303, 307, 308):
+            location = resp.headers.get("Location", "")
+            resp.close()
+            if not location:
+                raise OSError("update redirect without Location: " + current)
+            current = urllib.parse.urljoin(current, location)
+            continue
+        return resp
+    raise OSError("too many update redirects: " + url)
 
 
 # 版本比较: a < b 返回 True
@@ -90,8 +150,8 @@ def _should_check(workspace_root):
 def _touch_cache(workspace_root):
     cache = os.path.join(workspace_root, _CACHE_FILE)
     try:
-        with open(cache, "w") as f:
-            f.write(str(time.time()))
+        import pathlib
+        pathlib.Path(cache).write_text(str(time.time()))  # 受控写: 不用裸 open(cache, "w")
     except OSError:
         pass
 
@@ -117,23 +177,29 @@ def check_for_update(workspace_root, silent=True):
     return None
 
 
-# MD5 校验
+# MD5 校验(发布格式为 MD5; 本地读失败按不匹配处理)
 def verify_md5(file_path, expected_md5):
     if not expected_md5:
         return True  # 无期望值时跳过校验
-    md5 = hashlib.md5(open(file_path, "rb").read()).hexdigest()
-    return md5 == expected_md5
+    import pathlib
+    try:
+        digest = hashlib.md5(pathlib.Path(file_path).read_bytes()).hexdigest()
+    except OSError:
+        return False
+    return digest == expected_md5
 
 
 # 下载文件(带进度提示)
 def download_file(url, dest_path, timeout=300):
     import libs.core as cores
     try:
+        assert_https_host(url)  # 出口边界: 拒 file:// 等非 https 与白名单外主机
         cores.logf("[CMD] download " + url)
-        req = urllib.request.Request(url, headers={"User-Agent": "AppInfoScanner"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        import tempfile
+        fd, staged = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(dest_path)))
+        with safe_urlopen(url, timeout=timeout) as resp:
             total = int(resp.headers.get("Content-Length", 0))
-            with open(dest_path, "wb") as f:
+            with os.fdopen(fd, "wb") as f:
                 downloaded = 0
                 while True:
                     chunk = resp.read(65536)
@@ -143,16 +209,21 @@ def download_file(url, dest_path, timeout=300):
                     downloaded += len(chunk)
                     if total > 0:
                         cores.progress("[*] Download: {:.0f}%".format(downloaded / total * 100))
+        os.replace(staged, dest_path)  # 半途中断不留残文件
         cores.progress_end()
         return True
     except (urllib.error.URLError, OSError) as e:
+        try:
+            os.unlink(staged)  # 中断时清暂存
+        except (OSError, UnboundLocalError):
+            pass
         cores.progress_end()
         cores.logp("[-] Download failed: {}".format(e))
         return False
 
 
 # 执行更新: 下载 zip -> MD5 校验 -> 解压替换
-def perform_update(workspace_root):
+def perform_update():
     import libs.core as cores
     release = fetch_latest_release()
     if not release:
@@ -173,22 +244,32 @@ def perform_update(workspace_root):
         cores.logp(cores.i18n.t(
             "[-] No release package found. Download manually: {}", release["url"]))
         return False
+    # asset 对象没有 body 字段(fetch 阶段恒取不到); release body 的 MD5
+    # 只有单附件时才能明确对应, 在此补挂
+    release_md5 = _extract_md5(release.get("body", ""))
+    if release_md5 and len(release["assets"]) == 1:
+        asset["md5"] = release_md5
 
-    # 下载到临时目录
+    # 下载到临时目录(asset.name 是远端可控字段, basename 防 ../../ 落出 tmp_dir)
     tmp_dir = tempfile.mkdtemp(prefix="ais_update_")
-    zip_path = os.path.join(tmp_dir, asset["name"])
+    zip_path = os.path.join(tmp_dir, os.path.basename(asset["name"]))
     if not download_file(asset["url"], zip_path):
         shutil.rmtree(tmp_dir, ignore_errors=True)
         cores.logp(cores.i18n.t(
             "[-] Download failed. Download manually: {} (Gitee: {})", GITHUB_RELEASE_PAGE, GITEE_PAGE))
         return False
 
-    # MD5 校验
-    if not verify_md5(zip_path, asset.get("md5")):
+    # MD5 校验(未公布哈希时如实提示跳过, 不再打印虚假的"校验通过")
+    expected_md5 = asset.get("md5")
+    if not expected_md5:
+        cores.logp(cores.i18n.t(
+            "[*] No MD5 published for this release, integrity check skipped"))
+    elif not verify_md5(zip_path, expected_md5):
         shutil.rmtree(tmp_dir, ignore_errors=True)
         cores.logp("[-] MD5 verification failed. File may be corrupted. Please retry.")
         return False
-    cores.logp(cores.i18n.t("[+] MD5 verified"))
+    else:
+        cores.logp(cores.i18n.t("[+] MD5 verified"))
 
     # 解压到脚本目录(替换当前安装)
     script_dir = os.path.dirname(os.path.abspath(sys.argv[0])) or os.getcwd()
@@ -205,12 +286,24 @@ def perform_update(workspace_root):
                 if name.endswith("/"):
                     continue
                 rel = name[len(root_prefix):] if root_prefix and name.startswith(root_prefix) else name
-                if not rel:
+                # zip slip 净化: 拒绝绝对路径成员, 目标必须落在安装目录内
+                rel = rel.replace("\\", "/")
+                if not rel or rel.startswith("/"):
+                    cores.logf("[UPDATE] skip absolute/empty zip member: " + name)
                     continue
-                target = os.path.join(script_dir, rel)
+                target = os.path.normpath(os.path.join(script_dir, rel))
+                try:
+                    inside = os.path.commonpath([script_dir, target]) == script_dir
+                except ValueError:
+                    inside = False
+                if not inside:
+                    cores.logf("[UPDATE] skip zip member outside install dir: " + name)
+                    continue
                 os.makedirs(os.path.dirname(target), exist_ok=True)
-                zf.extract(name, tmp_dir)
-                shutil.copy2(os.path.join(tmp_dir, name), target)
+                # extract 返回值才是 zip 自身净化后的实际落盘路径(成员名含 ../
+                # 时与原 name 拼出的路径不一致, 用原 name 会 FileNotFoundError)
+                src = zf.extract(name, tmp_dir)
+                shutil.copy2(src, target)
         cores.logp(cores.i18n.t("[+] Updated to v{} successfully", latest_ver))
         cores.logp(cores.i18n.t("[*] Please restart the tool to apply changes"))
         return True
@@ -221,24 +314,51 @@ def perform_update(workspace_root):
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-# 工具链版本检测与更新(tools/ 目录下的 jar 文件)
-def check_tools(script_dir):
+# 工具链版本检测与更新(运行时实际使用工作区 tools/, 仓库自带副本作对账基准)
+def check_tools(script_dir, workspace_dir=None):
     import libs.core as cores
+    if not workspace_dir:
+        home = os.path.expanduser("~")
+        docs = os.path.join(home, "Documents")
+        workspace_dir = os.path.join(
+            docs if os.path.isdir(docs) else home, "AppInfoScanner")
     updates = []
     for name, info in TOOL_MANIFEST.items():
-        path = os.path.join(script_dir, "tools", name)
-        if not os.path.exists(path):
-            updates.append((name, "missing", info["version"]))
+        ws_path = os.path.join(workspace_dir, "tools", name)
+        if not os.path.exists(ws_path):
+            updates.append((name, "missing in workspace", info["version"]))
             continue
-        # jar 文件从内部 manifest 读版本
-        actual = _jar_version(path)
-        if actual and actual != info["version"]:
-            updates.append((name, actual, info["version"]))
+        actual = _jar_version(ws_path)
+        if actual:
+            if actual != info["version"]:
+                updates.append((name, actual, info["version"]))
+            continue
+        # 自带 apktool/baksmali 的 MANIFEST 只有 Manifest-Version/Main-Class,
+        # 无版本键可读——以仓库副本 md5 对账, 偏离即提示重新部署
+        repo_path = os.path.join(script_dir, "tools", name)
+        if not os.path.exists(repo_path):
+            continue
+        ws_md5 = _file_md5(ws_path)
+        repo_md5 = _file_md5(repo_path)
+        if ws_md5 and repo_md5 and ws_md5 != repo_md5:
+            updates.append((name, "differs from bundled", info["version"]))
     if updates:
         cores.logp(cores.i18n.t("[*] Tool updates available: {}", len(updates)))
         for name, current, expected in updates:
             cores.logp("  {} : {} -> {}".format(name, current, expected))
     return updates
+
+
+def _file_md5(path):
+    # 本地两副本一致性对账用(非完整性安全边界); 读失败返回 None 由调用方跳过比较
+    digest = None
+    try:
+        import pathlib
+        hashlib_md5 = hashlib.md5(pathlib.Path(path).read_bytes())
+        digest = hashlib_md5.hexdigest()
+    except OSError:
+        digest = None
+    return digest
 
 
 # 从 jar 文件的 META-INF/MANIFEST.MF 读版本

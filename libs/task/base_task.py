@@ -4,7 +4,6 @@
 # Github: https://github.com/kelvinBen/AppInfoScanner
 # Gitee: https://gitee.com/kelvin_ben/AppInfoScanner
 import os
-import re
 import sys as _sys
 from queue import Queue
 import libs.core as cores
@@ -18,32 +17,18 @@ from libs.task.download_task import DownloadTask
 
 
 # stdout 是 Agent 管道出口: hash/full 模式下敏感值必须脱敏, 完整值按设计
-# 仅保留在 report.json 文件(_deep_redact 只认旧 ]-->: 内联格式, 对新 payload
-# 的 {rule:[{value}]} 分组结构与 other/ai_verdict 列表形态在此显式处理)
+# 仅保留在 report.json 文件; 分组结构与 other/ai_verdict 列表形态的值级
+# 脱敏与 json 落盘共用 report.redact_payload_values, 两条出口口径一致
 def redact_payload_for_stdout(payload):
-    if getattr(cores, "redact_mode", "none") == "none":
-        return payload
-    for section in ("credentials", "pii"):
-        for rule, items in (payload.get(section) or {}).items():
-            for item in items if isinstance(items, list) else []:
-                if isinstance(item, dict) and item.get("value"):
-                    item["value"] = cores.redact(item["value"])
-    # other 桶是 [{value, files}] 列表形态(Suspected_SecretKey 密钥材料同泄漏路径)
-    for item in payload.get("other") or []:
-        if isinstance(item, dict) and item.get("value") and "]-->:" in item["value"]:
-            head, _, val = item["value"].partition("]-->:")
-            item["value"] = head + "]-->: " + cores.redact(val.strip())
-    for verdict in payload.get("ai_verdict") or []:
-        if isinstance(verdict, dict) and verdict.get("value"):
-            verdict["value"] = cores.redact(verdict["value"])
-    return payload
+    return report.redact_payload_values(payload)
 
 
 class BaseTask(object):
     # 统一初始化入口
 
     def __init__(self, types="Android", inputs="", rules="", sniffer=False, threads=10, package="",
-                 unpack=False, prefer_dump=None, scope=None, agent=False, output_format="all"):
+                 unpack=False, prefer_dump=None, scope=None, agent=False, allow_sniffer=False,
+                 output_format="all"):
         # 统一初始化入口
         # 实例级可变状态(不用类属性: 同进程多次任务会累积泄漏)
         self.thread_list = []
@@ -54,15 +39,20 @@ class BaseTask(object):
         self.path = inputs
         if rules:
             cores.config.filter_strs.append(r'.*'+str(rules)+'.*')
-        # Agent 模式安全默认: 强制关嗅探(越权交互)、禁止 --unpack(不动设备)、
-        # 英文输出、结果目录隔离(agent- 前缀)
+        # Agent 模式安全默认: 嗅探默认关(要 --allow-sniffer + --scope 双闸)、禁止 --unpack
+        # (不动设备)、英文输出、结果目录隔离(agent- 前缀)
         self.agent_mode = bool(agent)
         self.output_format = output_format
         cores.json_only = (output_format == "json-only")
+        if allow_sniffer and not self.agent_mode:
+            raise cores.TaskError("--allow-sniffer only applies to --agent; otherwise use --sniffer")
+        if unpack and self.agent_mode:
+            raise cores.TaskError("--unpack is not allowed in agent mode")
         if self.agent_mode:
-            sniffer = False
-            if unpack:
-                raise cores.TaskError("--unpack is not allowed in agent mode")
+            if allow_sniffer and not scope:
+                # 无清单时嗅探会打所有提取到的域名, agent 侧没有人复核, 必须拒
+                raise cores.TaskError("--allow-sniffer requires --scope in agent mode")
+            sniffer = allow_sniffer
         self.sniffer = sniffer  # --sniffer 显式开启, 默认关闭
         self.threads = threads
         self.package = package
@@ -70,6 +60,10 @@ class BaseTask(object):
         self.prefer_dump = prefer_dump
         self.scope_file = scope
         self.scope_domains = self.__load_scope__() if scope else None
+        if self.agent_mode and self.sniffer:
+            # 嗅探行不进脱敏通道, 谁放行的要能查——授权结果记入 run.log
+            cores.logp(cores.i18n.t("[*] Sniffing restricted to {} scope domains",
+                                    len(self.scope_domains or [])))
         self.file_queue = Queue()
 
     # Agent 断点续扫: 已处理文件 MD5 缓存, 重试时跳过;
@@ -101,7 +95,7 @@ class BaseTask(object):
                 done = json.load(f).get("files", {})
         except (OSError, ValueError):
             pass
-        keep, skipped, replayed = [], 0, 0
+        keep_pairs, skipped, replayed = [], 0, 0
         stale_cache = False
         while not scan_queue.empty():
             item = scan_queue.get()
@@ -117,11 +111,12 @@ class BaseTask(object):
                 else:
                     stale_cache = True
                 continue
-            keep.append(item)
-        for item in keep:
+            # 保留(路径, md5)对: 建缓存时直接复用, 不对同一文件算第二遍 MD5
+            keep_pairs.append((item, digest))
+        for item, _ in keep_pairs:
             scan_queue.put(item)
-        self._scanned_md5 = [d for d in (self.__file_md5__(x) for x in keep) if d]
-        self._scanned_paths = list(keep)
+        self._scanned_md5 = [d for _, d in keep_pairs if d]
+        self._scanned_paths = [p for p, _ in keep_pairs]
         if skipped:
             cores.logp(cores.i18n.t(
                 "[*] Agent resume: skipped {} cached files, replayed {} hits",
@@ -153,11 +148,12 @@ class BaseTask(object):
             }
         try:
             os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-            # 原子写(tmp+rename): 并行实例同时记录时不损坏, 最多丢一次合并
-            tmp_path = cache_path + ".tmp." + str(os.getpid())
-            with open(tmp_path, "w", encoding="utf-8") as f:
+            # 原子写(mkstemp+rename): 并行实例同时记录时不损坏, 最多丢一次合并
+            import tempfile
+            fd, staged = tempfile.mkstemp(dir=os.path.dirname(cache_path))
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump({"files": done}, f, ensure_ascii=False, indent=2)
-            os.replace(tmp_path, cache_path)
+            os.replace(staged, cache_path)
         except OSError as e:
             cores.logf("[AGENT] write cache failed: {}".format(e))
 
@@ -384,5 +380,8 @@ class BaseTask(object):
                     self.domain_history_list.append(domain)
                     domain_count = lines.count(line)
                     if domain_count >= cout:
-                        cores.config.filter_no.append(".*" + re.escape(domain))
+                        # 历史高频域名按裸域名进后缀表(父域语义匹配);
+                        # 旧写法 ".*域名" 正则会误杀 notmy域名 类同尾串
+                        if domain not in cores.config.filter_no_domains:
+                            cores.config.filter_no_domains.append(domain)
                 f.close()

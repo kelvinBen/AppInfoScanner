@@ -46,8 +46,10 @@ def cli():
               help="Enable network sniffing (default: disabled for safety).")
 @click.option("--scope", required=False, type=str, default=None,
               help="Path to an authorized-domain list file; only listed domains are sniffed.")
+@click.option("--allow-sniffer", is_flag=True, default=False,
+              help="Agent mode only: permit sniffing of the --scope allowlist (default: off).")
 @click.option("--agent", is_flag=True, default=False,
-              help="AI Agent mode: sniffing forced off, --unpack banned, English output, isolated results.")
+              help="AI Agent mode: sniffing off unless --allow-sniffer + --scope, --unpack banned, English output, isolated results.")
 @click.option("--redact", required=False,
               type=click.Choice(["none", "hash", "full"]), default=None,
               help="Output redaction level (default: hash in agent mode, none otherwise).")
@@ -57,7 +59,7 @@ def cli():
 @click.option("--timeout", required=False, type=int, default=None,
               help="Total task timeout in seconds (agent mode defaults to 300).")
 def android(inputs: str, rules: str, sniffer: bool, no_resource: bool, all: bool, threads: int, output,
-            package: str, unpack: bool, prefer_dump: str, scope: str, agent: bool, redact: str = None, output_format: str = "all", timeout: int = None) -> None:
+            package: str, unpack: bool, prefer_dump: str, scope: str, agent: bool, allow_sniffer: bool = False, redact: str = None, output_format: str = "all", timeout: int = None) -> None:
     if agent:
         os.environ["APPINFO_LANG"] = "en"
         output = output or "agent-out"
@@ -70,7 +72,7 @@ def android(inputs: str, rules: str, sniffer: bool, no_resource: bool, all: bool
     def _run():
         BaseTask("Android", inputs, rules, sniffer, threads, package,
                  unpack=unpack, prefer_dump=prefer_dump, scope=scope, agent=agent,
-                 output_format=output_format).start()
+                 allow_sniffer=allow_sniffer, output_format=output_format).start()
 
     try:
         bootstrapper = Bootstrapper(__file__, output, all, no_resource, inputs)
@@ -99,6 +101,8 @@ def android(inputs: str, rules: str, sniffer: bool, no_resource: bool, all: bool
               help="Enable network sniffing (default: disabled for safety).")
 @click.option("--scope", required=False, type=str, default=None,
               help="Path to an authorized-domain list file; only listed domains are sniffed.")
+@click.option("--allow-sniffer", is_flag=True, default=False,
+              help="Agent mode only: permit sniffing of the --scope allowlist (default: off).")
 @click.option("-n", '--no-resource', is_flag=True, default=False,
               help="Ignore all resource files, including network sniffing. It is not enabled by default.")
 @click.option("-a", '--all', is_flag=True, default=False,
@@ -107,7 +111,7 @@ def android(inputs: str, rules: str, sniffer: bool, no_resource: bool, all: bool
               help="Set the number of concurrency. The larger the concurrency, the faster the speed. The default value is 10.")
 @click.option("-o", '--output', required=False, type=str, default=None, help="Specify the result set output directory.")
 @click.option("--agent", is_flag=True, default=False,
-              help="AI Agent mode: sniffing forced off, --unpack banned, English output, isolated results.")
+              help="AI Agent mode: sniffing off unless --allow-sniffer + --scope, --unpack banned, English output, isolated results.")
 @click.option("--redact", required=False,
               type=click.Choice(["none", "hash", "full"]), default=None,
               help="Output redaction level (default: hash in agent mode, none otherwise).")
@@ -116,7 +120,7 @@ def android(inputs: str, rules: str, sniffer: bool, no_resource: bool, all: bool
               help="Output format: json-only prints the report JSON to stdout (for Agent piping).")
 @click.option("--timeout", required=False, type=int, default=None,
               help="Total task timeout in seconds (agent mode defaults to 300).")
-def ios(inputs: str, rules: str, sniffer: bool, no_resource: bool, all: bool, threads: int, output: str, scope: str = None, agent: bool = False, redact: str = None, output_format: str = "all", timeout: int = None) -> None:
+def ios(inputs: str, rules: str, sniffer: bool, no_resource: bool, all: bool, threads: int, output: str, scope: str = None, agent: bool = False, allow_sniffer: bool = False, redact: str = None, output_format: str = "all", timeout: int = None) -> None:
     if agent:
         os.environ["APPINFO_LANG"] = "en"
         output = output or "agent-out"
@@ -128,7 +132,7 @@ def ios(inputs: str, rules: str, sniffer: bool, no_resource: bool, all: bool, th
 
     def _run():
         BaseTask("iOS", inputs, rules, sniffer, threads, scope=scope,
-                 agent=agent, output_format=output_format).start()
+                 agent=agent, allow_sniffer=allow_sniffer, output_format=output_format).start()
 
     try:
         bootstrapper = Bootstrapper(__file__, output, all, no_resource, inputs)
@@ -157,6 +161,8 @@ def ios(inputs: str, rules: str, sniffer: bool, no_resource: bool, all: bool, th
               help="Enable network sniffing (default: disabled for safety).")
 @click.option("--scope", required=False, type=str, default=None,
               help="Path to an authorized-domain list file; only listed domains are sniffed.")
+@click.option("--allow-sniffer", is_flag=True, default=False,
+              help="Agent mode only: permit sniffing of the --scope allowlist (default: off).")
 @click.option("-n", '--no-resource', is_flag=True, default=False,
               help="Ignore all resource files, including network sniffing. It is not enabled by default.")
 @click.option("-a", '--all', is_flag=True, default=False,
@@ -165,7 +171,7 @@ def ios(inputs: str, rules: str, sniffer: bool, no_resource: bool, all: bool, th
               help="Set the number of concurrency. The larger the concurrency, the faster the speed. The default value is 10.")
 @click.option("-o", '--output', required=False, type=str, default=None, help="Specify the result set output directory.")
 @click.option("--agent", is_flag=True, default=False,
-              help="AI Agent mode: sniffing forced off, --unpack banned, English output, isolated results.")
+              help="AI Agent mode: sniffing off unless --allow-sniffer + --scope, --unpack banned, English output, isolated results.")
 @click.option("--redact", required=False,
               type=click.Choice(["none", "hash", "full"]), default=None,
               help="Output redaction level (default: hash in agent mode, none otherwise).")
@@ -174,7 +180,7 @@ def ios(inputs: str, rules: str, sniffer: bool, no_resource: bool, all: bool, th
               help="Output format: json-only prints the report JSON to stdout (for Agent piping).")
 @click.option("--timeout", required=False, type=int, default=None,
               help="Total task timeout in seconds (agent mode defaults to 300).")
-def web(inputs: str, rules: str, sniffer: bool, no_resource: bool, all: bool, threads: int, output: str, scope: str = None, agent: bool = False, redact: str = None, output_format: str = "all", timeout: int = None) -> None:
+def web(inputs: str, rules: str, sniffer: bool, no_resource: bool, all: bool, threads: int, output: str, scope: str = None, agent: bool = False, allow_sniffer: bool = False, redact: str = None, output_format: str = "all", timeout: int = None) -> None:
     if agent:
         os.environ["APPINFO_LANG"] = "en"
         output = output or "agent-out"
@@ -186,7 +192,7 @@ def web(inputs: str, rules: str, sniffer: bool, no_resource: bool, all: bool, th
 
     def _run():
         BaseTask("Web", inputs, rules, sniffer, threads, scope=scope,
-                 agent=agent, output_format=output_format).start()
+                 agent=agent, allow_sniffer=allow_sniffer, output_format=output_format).start()
 
     try:
         bootstrapper = Bootstrapper(__file__, output, all, no_resource, inputs)
@@ -215,24 +221,26 @@ def update(check, tools):
         script_dir = os.path.dirname(os.path.abspath(__file__))
         updates = updater.check_tools(script_dir)
         if not updates:
-            print("All tools are up to date.")
+            cores.logp(cores.i18n.t("[*] All tools are up to date."))
         return
     if check:
         release = updater.fetch_latest_release()
         if not release:
-            print("Cannot reach GitHub. Download manually:")
-            print("  https://github.com/kelvinBen/AppInfoScanner/releases/latest")
-            print("  https://gitee.com/kelvin_ben/AppInfoScanner/releases")
+            cores.logp(cores.i18n.t("[-] Cannot reach GitHub. Download manually: {} (Gitee: {})",
+                                    "https://github.com/kelvinBen/AppInfoScanner/releases/latest",
+                                    "https://gitee.com/kelvin_ben/AppInfoScanner/releases"))
             return
         latest = release["tag"].lstrip("Vv").split("_")[0]
-        print("Current: v{}  Latest: v{}".format(updater.APP_VERSION, latest))
+        cores.logp(cores.i18n.t("[*] Current: v{}  Latest: v{}", updater.APP_VERSION, latest))
         if updater.version_lt(updater.APP_VERSION, latest):
-            print("Update available. Run 'python app.py update' to install.")
+            cores.logp(cores.i18n.t("[!] New version available: v{} (current v{}). Run 'python app.py update' or download: {}",
+                                    latest, updater.APP_VERSION,
+                                    "https://github.com/kelvinBen/AppInfoScanner/releases/latest"))
         else:
-            print("Already up to date.")
+            cores.logp(cores.i18n.t("[*] Already up to date (v{})", updater.APP_VERSION))
         return
     # 执行更新
-    updater.perform_update(os.path.expanduser("~"))
+    updater.perform_update()
 
 
 # 总超时执行: daemon 线程 + join(seconds); 超时抛 TimeoutError(退出码 3)
@@ -277,9 +285,10 @@ def init(section):
     try:
         wizard.run(section)
     except wizard.Cancel:
-        print("[*] 已取消, 未做任何修改")
+        cores.logp(cores.i18n.t("[*] Cancelled, nothing changed"))
     except OSError as e:
-        print("[-] {}".format(e))
+        # 异常文本自带(向导已按当前语言生成), 只加前缀不再套模板
+        cores.logp("[-] {}".format(e))
 
 
 def main():

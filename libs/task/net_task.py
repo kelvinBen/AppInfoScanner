@@ -11,8 +11,6 @@ from libs.core.report import extract_host, sniff_allowed, host_valid
 
 
 class NetTask(object):
-    value_list = []
-    domain_list = []
 
     def __init__(self, result_dict, app_history_list, domain_history_list, file_identifier, threads, scope_domains=None):
         self.result_dict = result_dict
@@ -24,6 +22,9 @@ class NetTask(object):
         self.domain_history_list = domain_history_list
         # 授权域名清单(None=不限制, set=仅清单内嗅探)
         self.scope_domains = scope_domains
+        # 实例级去重表(不做类属性: 同进程多次任务会跨实例累积 + in list O(n^2))
+        self.value_list = []
+        self.domain_list = []
 
     # 执行嗅探并返回行数据
     def start(self):
@@ -65,14 +66,16 @@ class NetTask(object):
                         continue
 
                     url_suffix = result[result.rindex(".")+1:].lower()
-                    sniffable = sniff_allowed(extract_host(result))
+                    # 嗅探策略与域名形态校验共用去端口的 host:
+                    # 带端口串(api.x.com:8080)不在 host_valid 字符集内, 会静默漏嗅
+                    host = extract_host(result)
+                    sniffable = sniff_allowed(host)
                     if not sniffable:
                         self.skipped_sniff += 1
                         cores.logf("[SNIFF-SKIP] internal address: " + result)
                     elif self.scope_domains is not None:
                         # 授权 scope 过滤: 域名或其父域必须在清单内
-                        host = extract_host(result).lower()
-                        host_labels = host.split(".")
+                        host_labels = host.lower().split(".")
                         in_scope = any(
                             ".".join(host_labels[i:]) in self.scope_domains
                             for i in range(len(host_labels)))
@@ -81,7 +84,7 @@ class NetTask(object):
                             self.skipped_sniff += 1
                             cores.logf("[SNIFF-SKIP] out of scope: " + result)
                     # 域名形态校验: 模板碎片(or wss/%1$s)不发嗅探请求
-                    if sniffable and host_valid(domain) and not(
+                    if sniffable and host_valid(host) and not(
                             cores.resource_flag and url_suffix in sniffer_filter_suffix):
                         self.domain_queue.put(
                             {"domain": domain, "url_ip": result})

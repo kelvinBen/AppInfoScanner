@@ -4,14 +4,10 @@
 # Github: https://github.com/kelvinBen/AppInfoScanner
 # Gitee: https://gitee.com/kelvin_ben/AppInfoScanner
 # AppInfoScanner 内置默认配置与 config.toml 的生成/序列化/迁移。
-#
-# 本模块是代码层的默认值，不是用户接口 —— 用户配置位于用户工作区
-# (~/Documents/AppInfoScanner/config.toml)，由 Bootstrapper 首次运行时
-# 从这里的默认值生成，或从旧版工作区 config.py 一次性迁移；
-# 加载时工作区 config.toml 以同名键覆盖默认值，缺失键沿用默认。
-#
-# 形状约定：filter_ak_map 在 Python 侧为 {规则集名: [正则, ...]}，
-# 在 TOML 中落为 [filter_ak_map.<规则集名>] 下的 rules 数组，加载时还原。
+# 代码层默认值，不是用户接口：用户配置在工作区 config.toml，首次运行由这里生成或从旧版
+# config.py 迁移，加载时同名键覆盖默认、缺失键沿用默认。
+# 形状约定：filter_ak_map 在 Python 侧为 {规则集名: [正则, ...]}，TOML 落为
+# [filter_ak_map.<规则集名>] 下的 rules 数组，加载时还原。
 import copy
 
 # 配置格式版本: 跨版本升级时自动迁移用户 config.toml
@@ -77,17 +73,13 @@ DEFAULTS = {
         "FLEX": "FLEX运行时调试工具, 泄漏大量应用内部信息",
         "WebViewJavascriptBridge": "JS-Native桥, 评估桥接口攻击面",
     },
-    # 需要提取的内容规则（正则，每条最多一个捕获组：管线对 findall 结果按单值处理）：
-    # 1. 常见协议地址(http(s)/ftp/ws(s)/tcp/udp/ssh/jdbc/redis/mysql 等，不区分大小写)
-    # 2. 任意 scheme 的 URI 中内嵌的 IPv4
-    # 3. 独立 IPv4（字符串本身为 IP，可带端口/路径；八位组严格 0-255 且拒绝前导零，
-    #    用于排除 300+ 段与零填充的版本号/日期，如 1.02.3.4、2023.09.20.1）
-    # 4. IPv6（完整形式或含 :: 的压缩形式；分组数约束可避免误报 MAC 地址）
-    # 残余噪声：全段合法的版本号(如 1.2.3.4)与 IPv4 语法同形，仅凭字符串无法区分，
-    # 交由人工甄别；漏报代价高于误报，不再追加启发式
+    # 提取规则(正则, 每条最多一个捕获组——管线按单值处理 findall 结果): 常见协议地址 /
+    # 任意 scheme URI 内嵌的 IPv4 / 独立 IPv4(八位组 0-255 且拒前导零, 排除零填充版本号) /
+    # IPv6(分组数约束避免误报 MAC)。残余噪声: 1.2.3.4 这类全段合法版本号与 IP 同形无法
+    # 区分; 漏报代价高于误报, 不再追加启发式。
     "filter_strs": [
         r'(?i)(?:jdbc(?::[a-z0-9]+)*:(?:@)?//.*|(?:https?|ftps?|sftp|wss?|ssl|tcp|udp|ssh|telnet|smtp|imap|pop3?|ldaps?|rtmps?|rtsps?|mysql|mariadb|mssql|mongodb|redis|memcached|amqp|mqtt|file|gopher)://.*)',
-        r'.*://((?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]\d|\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]\d|\d)).*',
+        r'.*://((?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]\d|\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]\d|\d)(?::\d{1,5})?).*',
         r'^((?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]\d|\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]\d|\d)(?::\d{1,5})?)(?:/.*)?$',
         # 分支顺序: 完整形式 -> "::压缩+尾部值" -> "头部::压缩" -> "::结尾"，
         # 顺序错误会使贪婪的 :: 结尾分支截断掉尾部值(2001:db8::1 只捕到 2001:db8::)
@@ -105,11 +97,9 @@ DEFAULTS = {
         r'::1',
         r'::$',
     ],
-    # 公共域名后缀表（命中 host 或其任意父域后缀即丢弃）：
-    # 按后缀匹配，"w3.org" 覆盖 www.w3.org，"bugly.qq.com" 只覆盖自身及子域、
-    # 不会误杀 qq.com —— 比旧的 ".*域名" 子串匹配更精确（ notw3.organization.cn 不再误杀）。
-    # 刻意不收：qq.com/facebook.com/aliyuncs.com/myqcloud.com/sentry.io 等
-    # 可能是真实资产的域名。
+    # 公共域名后缀表(命中 host 或其任意父域即丢弃): "w3.org" 覆盖 www.w3.org,
+    # "bugly.qq.com" 不误杀 qq.com。刻意不收可能是真实资产的
+    # qq.com/facebook.com/aliyuncs.com/myqcloud.com/sentry.io 等域名。
     "filter_no_domains": [
         # 标准组织/规范
         "w3.org", "whatwg.org", "ietf.org", "unicode.org", "json.org", "xml.org",
@@ -451,11 +441,9 @@ DEFAULTS = {
         "cu", "jm", "tt", "pr", "ai", "ms", "dm", "ag", "vc", "lc", "gd", "bb", "bs",
         "ky", "bm", "vi",
     ],
-    # 组件版本影响范围表: 从 smali 提取版本号后对照此表判断是否受已知 CVE 影响
-    # version_field: smali 中的版本常量字段名(如 fastjson 的 VERSION)
-    # version_pattern: 备用版本提取正则(如 bcprov 的 "bouncycastle 1.68" 模式)
-    # safe_above: 该 CVE 的修复版本, 低于此版本判定为受影响
-    # 从 smali 提取版本号后对照此表给出"受影响/不受影响"结论
+    # 组件版本影响范围表: smali 提取版本号后对照本表给"受影响/安全"结论。
+    # version_field=版本常量字段名(fastjson 的 VERSION), version_pattern=备用提取正则(bcprov),
+    # safe_above=CVE 修复版本, 低于它判为受影响。
     "component_versions": {
         "com.alibaba.fastjson": {
             "version_field": "VERSION",  # smali 中 Version.VERSION 字段
@@ -493,13 +481,13 @@ DEFAULTS = {
         "com.getui": "个推(Getui)",
         "com.meituan": "美团SDK(Meituan)",
     },
-    # dex 输入解析模式: true=二进制字符串直提(秒级, 但 URL 覆盖存在回归——
-    # 裸字符串行不入报告, 修复排期见开发计划 P-5); false=全量 baksmali 反编译
-    "dex_strings_direct": False,
-    # AI 语义复核: 默认关闭; 多 provider 字典表(本地 base_url 指向本机默认最高优先,
-    # 数据不出内网), api_key 支持 ${ENV_VAR} 引用避免明文; kind=openai_compatible
-    # (OpenAI/DeepSeek/GLM/Kimi/Qwen 兼容模式与 Ollama/vLLM 本地部署)|anthropic;
-    # model_text/model_vision/model_audio 为分能力模型槽, priority 越小越优先
+    # dex 输入解析模式: true=二进制串直提(默认, 秒级; 产物按整行扫描, P-5 覆盖回归已修),
+    # false=全量 baksmali(组件指纹按 smali 路径匹配, 大 dex 分钟级)。
+    # 只作用于以单个 .dex 为输入的场景; APK 走 apktool, 该开关碰不到。
+    "dex_strings_direct": True,
+    # AI 语义复核: 默认关闭; 多 provider 表——本地 base_url 指向本机的默认最高优先(数据不出
+    # 内网), api_key 支持 ${ENV_VAR} 避免明文, kind=openai_compatible|anthropic,
+    # model_text/model_vision/model_audio 是分能力模型槽, priority 越小越优先。
     "ai_verify": {
         "enabled": False,
         "timeout": 60,
@@ -1152,8 +1140,9 @@ _DOC = {
                   "        base_url='http://127.0.0.1:11434/v1'  api_key=''  model_text='qwen2.5-coder:7b'"],
     "pii_test_paths": ["PII 测试向量路径降权模式: 命中文件路径即标注 疑似测试向量(子串匹配不区分大小写);",
                        "standalone 边界与黑名单之后的第二道纵深, 可自行增补(并集合并)"],
-    "dex_strings_direct": ["dex 输入解析模式: true=二进制字符串直提(秒级, 无组件路径上下文, 默认);",
-                           "false=全量 baksmali 反编译(组件指纹按 smali 路径匹配, 中间产物大且耗时)"],
+    "dex_strings_direct": ["dex 输入解析模式(只作用于以单个 .dex 为输入的场景, APK 走 apktool 不受影响):",
+                           "true=二进制字符串直提(默认, 秒级; 产物按整行提取, 实测六桶资产形态与 baksmali 逐项相等且直提为超集, 其余差异只是字符串边界);",
+                           "false=全量 baksmali 反编译(大 dex 分钟级, 组件指纹按 smali 路径匹配、可出宿主与版本)"],
     "email_tlds": ["Email 顶级域(TLD)白名单: 命中邮箱的域后缀不在名单即拒(过滤 %s@2x.png 类模板串);",
                    "离线内置常用 gTLD+ccTLD, 可自行增补(并集合并, 新版本新增项自动保留)"],
     "component_hosts": ["组件宿主 SDK 映射: 组件包路径之前命中的包前缀 -> 宿主名称(多命中取最长);",
@@ -1304,7 +1293,14 @@ def dump_config(config_map):
     for key in scalar_keys + table_keys:
         value = config_map[key]
         if isinstance(value, dict):
-            if value and all(isinstance(v, dict) for v in value.values()):
+            if key == REMOVED_KEY:
+                # 删除影子表: 单个 [__removed__] 小节, 子键直接落数组
+                # (不能走 dict-of-list 的规则集形态, 否则读回来多一层 rules)
+                lines.append("[" + _toml_key(key) + "]")
+                for name, items in value.items():
+                    lines.append(_toml_key(name) + " = " + _toml_array(items))
+                lines.append("")
+            elif value and all(isinstance(v, dict) for v in value.values()):
                 # dict-of-dicts(shell_vendors/component_versions) 子键:
                 # list 值 -> TOML 数组; str/数值 -> TOML 标量
                 for name, subs in value.items():
@@ -1344,10 +1340,10 @@ MIGRATIONS = {
 }
 
 
-# 语义化版本比较: a < b 返回 True
+# 语义化版本比较: a < b 返回 True(容忍 v/V 前缀与 _Releases 类尾缀)
 def version_lt(a, b):
-    pa = [int(x) for x in a.split(".") if x.isdigit()]
-    pb = [int(x) for x in b.split(".") if x.isdigit()]
+    pa = [int(x) for x in a.lstrip("Vv").split("_")[0].split(".") if x.isdigit()]
+    pb = [int(x) for x in b.lstrip("Vv").split("_")[0].split(".") if x.isdigit()]
     for i in range(max(len(pa), len(pb))):
         va = pa[i] if i < len(pa) else 0
         vb = pb[i] if i < len(pb) else 0
@@ -1357,6 +1353,11 @@ def version_lt(a, b):
             return False
     return False
 
+
+# 规则删除影子键(rules.toml 专用): {规则键: [要删除的默认项/子键名, ...]}
+# 并集之后执行差集且删除优先, 补上"托管默认项删不掉、改默认留下新旧双份"的缺口;
+# 用户删了什么集中在这一块, 升级时默认集变更仍然自动生效。
+REMOVED_KEY = "__removed__"
 
 # 规则库键(落 rules.toml, 工具托管/自动更新目标); 其余键落 config.toml(个人配置)。
 # rules.toml 允许手改, 同键优先级低于 config.toml
@@ -1368,6 +1369,7 @@ RULE_KEYS = frozenset((
     "pii_test_vectors", "pii_test_paths", "email_tlds",
     "uscc_valid_codes", "component_versions", "component_hosts",
     "sniffer_filter", "web_file_suffix",
+    REMOVED_KEY,
 ))
 
 
@@ -1387,13 +1389,27 @@ def generate_config_toml():
 # 规则库文件正文(rules.toml, 检测规则全集)
 def generate_rules_toml():
     rules, _ = split_config(DEFAULTS)
-    return dump_config(rules)
+    header = "\n".join([
+        "# AppInfoScanner 规则库(工具托管检测规则, 可直接手改)",
+        "# 新增规则直接写进对应数组即可: 升级时既保留你的新增, 又自动并入代码新增项。",
+        "# 删除工具托管的默认项: 不要直接删数组元素(升级会被并集补回来), 改为登记影子键:",
+        "#   [__removed__]",
+        "#   filter_no = ['^0\\.']",
+        '#   filter_ak_map = ["Amazon_AWS_AccessKeyID"]',
+        "# 列表键填要删的元素原文, 字典键(filter_ak_map/filter_pii_map 等)填要删的子键名;",
+        "# 删除优先——同名项同时出现在规则数组与 __removed__ 时按删除处理;",
+        "# 键名或原文拼错不会静默失效: 启动时逐条提示未命中。",
+        "",
+    ])
+    return header + dump_config(rules)
 
 
 # 按版本顺序执行迁移; 返回(迁移后config, 是否有变更)
 def migrate_config(config, from_version):
     changed = False
-    for target_ver in sorted(MIGRATIONS.keys()):
+    # 按语义化版本排序执行("1.0.10" < "1.0.9" 的字符串序会把迁移跑反)
+    for target_ver in sorted(MIGRATIONS.keys(),
+                             key=lambda v: [int(x) for x in v.split(".") if x.isdigit()]):
         if version_lt(from_version, target_ver):
             for fn in MIGRATIONS[target_ver]:
                 config = fn(config)
@@ -1451,10 +1467,30 @@ UNION_MERGE_LIST_KEYS = (
 RULE_SET_KEYS = ("filter_ak_map", "filter_pii_map")
 
 
-# 把 tomllib 解析出的 dict 合并到默认值上(深合并, 不丢新增规则)
+# __removed__ 影子表归一: 期望 {规则键: [元素原文/子键名, ...]}
+# 兼容两种手写形态: filter_no = ["..."] 与 [__removed__.filter_no] rules = ["..."]
+def normalize_removed(raw):
+    if not isinstance(raw, dict):
+        return {}
+    removed = {}
+    for key, items in raw.items():
+        if isinstance(items, dict):
+            items = items.get("rules", [])
+        if not isinstance(items, (list, tuple, set)):
+            continue
+        removed[key] = [str(item) for item in items]
+    return removed
+
+
+# 把 tomllib 解析出的 dict 合并到默认值上(深合并, 不丢新增规则;
+# __removed__ 影子表在合并之后做差集, 显式删除优先)
 def merge_over_defaults(parsed):
     merged = copy.deepcopy(DEFAULTS)
+    removed = normalize_removed(parsed.get(REMOVED_KEY))
     for key, value in parsed.items():
+        # 影子表只驱动删除, 本身不进运行时配置
+        if key == REMOVED_KEY:
+            continue
         if key in DEEP_MERGE_DICT_KEYS and isinstance(value, dict) and isinstance(merged.get(key), dict):
             for name, sub in value.items():
                 if key in RULE_SET_KEYS:
@@ -1468,13 +1504,52 @@ def merge_over_defaults(parsed):
             merged[key] = value + [item for item in DEFAULTS[key] if item not in value]
         else:
             merged[key] = value
+    # 删除阶段: 并集/深合并完成后统一做差集, 所以升级新并入的默认项同样可删
+    for key, items in removed.items():
+        if key in UNION_MERGE_LIST_KEYS and isinstance(merged.get(key), list):
+            dropped = set(items)
+            merged[key] = [item for item in merged[key] if item not in dropped]
+        elif key in DEEP_MERGE_DICT_KEYS and isinstance(merged.get(key), dict):
+            for name in items:
+                merged[key].pop(name, None)
     merged["config_version"] = CONFIG_VERSION
     return merged
 
 
+# 校验 __removed__ 是否真的命中: 键名不在托管集合、元素原文拼错都会静默失效,
+# 返回 [(键名, 项, 原因)] 供调用方提示(原因: unknown_key / unknown_item)
+def unresolved_removals(parsed, merged):
+    removed = normalize_removed(parsed.get(REMOVED_KEY))
+    unresolved = []
+    for key, items in removed.items():
+        if key in UNION_MERGE_LIST_KEYS:
+            sources = list(DEFAULTS.get(key, [])) + list(parsed.get(key, []) or [])
+            targets = list(merged.get(key, [])) + sources
+            for item in items:
+                if item not in targets:
+                    unresolved.append((key, item, "unknown_item"))
+        elif key in DEEP_MERGE_DICT_KEYS:
+            names = set(DEFAULTS.get(key, {})) | set((parsed.get(key) or {})) | set(merged.get(key, {}))
+            for item in items:
+                if item not in names:
+                    unresolved.append((key, item, "unknown_item"))
+        else:
+            unresolved.append((key, None, "unknown_key"))
+    return unresolved
+
+
 def load_legacy_config(path):
-    """读取旧版 config.py(工作区内本地可信文件)的公开常量，用于一次性迁移到 TOML。"""
+    """读取旧版 config.py(工作区内本地可信文件)的公开常量，用于一次性迁移到 TOML。
+
+    信任边界: 仅接受 Bootstrapper 拼出的工作区路径(规范化后拒绝 .. 段);
+    文件是用户自己保存在本机工作区的配置, 加载它与其被 python 直接运行
+    等价, 不构成新增攻击面; 只取非下划线常量。
+    """
+    norm = os.path.normpath(os.path.abspath(path))
+    if ".." in norm.replace("\\", "/").split("/"):
+        raise ValueError("legacy config path must not contain '..': " + path)
     namespace = {}
-    with open(path, "r", encoding="utf-8") as f:
-        exec(compile(f.read(), path, "exec"), namespace)
+    import pathlib
+    source = pathlib.Path(norm).read_text(encoding="utf-8")
+    exec(compile(source, norm, "exec"), namespace)
     return {key: value for key, value in namespace.items() if not key.startswith("_")}

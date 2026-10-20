@@ -20,6 +20,13 @@ class ParsesThreads(threading.Thread):
     # 单条提取字符串的最大长度，超长结果截断保存
     MAX_STRING_LENGTH = 512
 
+    # 整行扫描判定: 产物"一行一条字符串"(strings_NN.txt)或路径带 _line_scan_ 标记。
+    # 这类裸文件走引号提取会全丢(P-5 回归); 新增裸行产物只改这里, 不要复制判定。
+    @classmethod
+    def __line_scan_target__(cls, file_path):
+        return (str(file_path).lower().endswith(".txt")
+                or "_line_scan_" in str(file_path).lower())
+
     def __init__(self, threadID, name, file_queue, result_dict, types, comp_list=None):
         threading.Thread.__init__(self)
         self.file_queue = file_queue
@@ -128,7 +135,7 @@ class ParsesThreads(threading.Thread):
                     result = subprocess.run([str(strings_path), "-"], stdin=fin,
                                             capture_output=True)
         except FileNotFoundError:
-            cores.logp("[-] strings tool not found, skip: {}".format(file_path))
+            cores.logp(cores.i18n.t("[-] strings tool not found, skip: {}", file_path))
             return
         if result.returncode == 0:
             lines = result.stdout.decode('utf-8', 'ignore').splitlines()
@@ -145,6 +152,17 @@ class ParsesThreads(threading.Thread):
             for line in lines:
                 self.__parse_string__(line)
 
+    # 候选串来源: 源码取引号内片段, 整行扫描产物取整行; 两路都受 MAX_STRING_LENGTH 截断,
+    # 口径不一致会放大报告体量。
+    def __candidate_strings__(self, file_path, file_content):
+        if self.__line_scan_target__(file_path):
+            return [line.strip()[:self.MAX_STRING_LENGTH]
+                    for line in file_content.splitlines() if line.strip()]
+        # finditer 惰性迭代 + 截断超长结果，替代一次性 findall
+        pattern = re.compile(r'\"(.*?)\"')
+        return [match.group(1)[:self.MAX_STRING_LENGTH]
+                for match in pattern.finditer(file_content)]
+
     def __get_string_by_file__(self, file_path):
         # 大文件跳过：非贪婪正则在超大 js/html 上耗时失控，是扫描卡死的主要来源
         try:
@@ -155,10 +173,7 @@ class ParsesThreads(threading.Thread):
             return
         with open(file_path, "r", encoding="utf8", errors='ignore') as f:
             file_content = f.read()
-            # 获取到所有的字符串（finditer 惰性迭代 + 截断超长结果，替代一次性 findall）
-            pattern = re.compile(r'\"(.*?)\"')
-            results = [match.group(1)[:self.MAX_STRING_LENGTH]
-                       for match in pattern.finditer(file_content)]
+            results = self.__candidate_strings__(file_path, file_content)
 
             # AK/SK 检测: 前缀分桶优化 + 触发词门控
             if not (".js" == file_path[-3:] and self.types == "iOS"):
@@ -324,8 +339,13 @@ class ParsesThreads(threading.Thread):
             filter_resl = filter_str_pat.findall(result)
             # 过滤掉未搜索到的内容
             if len(filter_resl) != 0:
-                # 提取第一个结果
+                # 提取第一个结果; 多捕获组规则 findall 返回元组,
+                # 取第一个非空分组(与 AK/SK、PII 的元组口径一致), 否则线程会被打断
                 resl_str = filter_resl[0]
+                if isinstance(resl_str, tuple):
+                    resl_str = next((group for group in resl_str if group), "")
+                    if not resl_str:
+                        continue
                 # 过滤
                 if self.__filter__(resl_str) == 0:
                     continue
@@ -333,7 +353,7 @@ class ParsesThreads(threading.Thread):
                 self.threadLock.acquire()
                 # 控制台降噪：逐条命中仅在 -a(verbose) 时输出；默认模式走单行进度统计
                 if not cores.all_flag:
-                    cores.logp(("[+] The string searched for matching rule is: %s") % (resl_str))
+                    cores.logp(cores.i18n.t("[+] The string searched for matching rule is: {}", resl_str))
                 self.result_list.append(resl_str)
                 self.threadLock.release()
             continue

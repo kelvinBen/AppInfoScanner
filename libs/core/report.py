@@ -3,23 +3,22 @@
 # Author: kelvinBen (微信/WeChat: bromomo )
 # Github: https://github.com/kelvinBen/AppInfoScanner
 # Gitee: https://gitee.com/kelvin_ben/AppInfoScanner
-# AppInfoScanner v1.0.10 输出体系：结果分类聚合与 txt/json/xlsx 三格式报告。
-#
-# 输入是 ParsesThreads 产出的 result_dict {文件路径: set(结果字符串)}，
-# 分类规则：
-#   - "[规则集]-->: 值" 形态 -> 凭据(AK/SK)或个人/企业敏感信息(PII)，按
-#     filter_ak_map / filter_pii_map 的规则集名归属
-#   - 带 scheme 的地址(http(s)/jdbc/redis/... 同 filter_strs 规则口径) -> URL，
-#     从中提取 host 聚合为域名清单
-#   - 纯 IPv4/IPv6 -> IP 清单，IPv4 再分内网(10./172.16-31./192.168.与169.254链路本地)
-#     与公网；私网与链路本地在渗透场景是高价值资产
-#   - 其余(格式串/裸 token 等) -> other，只进明细区
+# AppInfoScanner 输出体系：结果分类聚合与 txt/json/xlsx 三格式报告。
+# 输入是 ParsesThreads 的 {文件路径: set(结果字符串)}，分类口径：
+#   "[规则集]-->: 值" → 凭据或 PII(按 filter_ak_map / filter_pii_map 的规则集名归属)
+#   带 scheme 的地址 → URL，并提取 host 聚合成域名清单
+#   纯 IPv4/IPv6 → IP 清单，IPv4 再分内网(10./172.16-31./192.168./169.254)与公网——
+#     私网与链路本地在渗透场景是高价值资产，不是噪声
+#   其余(格式串/裸 token 等) → other，只进明细区
+import os
 import re
 import json
 import datetime
 
+# 嗅探行第 10 列 Local IP 是本地出口源地址(sou_ip); IP 列取值可能是实测对端,
+# 也可能是 DNS 解析结果——后者带 "(解析所得, 非实测)" 后缀, 两种来源不混为一谈
 SNIFFER_HEADER = ("Number", "IP/URL", "Domain", "Status", "IP",
-                  "Server", "Title", "CDN", "Finger")
+                  "Server", "Title", "CDN", "Finger", "Local IP")
 
 # 与 default_config.filter_strs 的协议规则同口径：带 scheme 的视为 URL
 _URL_PATTERN = re.compile(
@@ -38,6 +37,7 @@ _HOST_VALID_RE = re.compile(
 def host_valid(host):
     # 字符集合法的单标签/点分域名或 IPv4 字面量才入清单;
     # 模板碎片(or wss/%1$s/自然语句)含空格与特殊字符, 全部拦截
+    host = (host or "").rstrip(".")  # 尾点 FQDN 规整后再校验
     if _IP4_PATTERN.match(host):
         return True   # IP 判定必须先行: 纯数字标签也被域名正则命中
     if not _HOST_VALID_RE.match(host):
@@ -72,10 +72,11 @@ def extract_host(value):
 
 # 判定是否私网/链路本地IPv4
 def is_private_ip4(ip):
-    try:
-        parts = [int(x) for x in ip.split(".")]
-    except ValueError:
+    parts = ip.split(".")
+    # 段数不足 4 的碎片("192")不应越界, 也不应误判
+    if len(parts) != 4 or not all(p.isdigit() for p in parts):
         return False
+    parts = [int(x) for x in parts]
     if parts[0] == 10 or parts[0] == 192 and parts[1] == 168:
         return True
     if parts[0] == 172 and 16 <= parts[1] <= 31:
@@ -228,6 +229,60 @@ def _deep_redact(node):
     return node
 
 
+# full/hash 模式按 payload 分组结构做值级脱敏(credentials/pii 为 {规则名:[{value,files}]},
+# other/ai_verdict 为列表); _deep_redact 只认旧 ]-->: 内联格式——json 落盘与 stdout 共用
+# 本函数, 口径必须一致。
+# 显式豁免: extra["sniffer"] 整行 10 格不进任何脱敏通道, 原样落四出口——它们是远端返回的
+# 网络侧观测而非样本机密, title/server/cdn 恰是资产识别主信号。暴露边界: 人工侧要 --sniffer
+# + --scope 才产生这些行, agent 侧还要 --allow-sniffer(默认关)。改任何一格须同步
+# test_field_feedback_batch5 的豁免用例。
+def redact_payload_values(payload):
+    cores = cores_mod()
+    if getattr(cores, "redact_mode", "none") == "none":
+        return payload
+    for section in ("credentials", "pii"):
+        for rule, items in (payload.get(section) or {}).items():
+            for item in items if isinstance(items, list) else []:
+                if isinstance(item, dict) and item.get("value"):
+                    item["value"] = cores.redact(item["value"])
+    # other 桶是 [{value, files}] 列表形态(Suspected_SecretKey 密钥材料、
+    # -r 自定义规则命中的裸串同泄漏路径): 裸串不带 ]-->: 标记也要脱敏
+    for item in payload.get("other") or []:
+        if isinstance(item, dict) and item.get("value"):
+            item["value"] = redact_detail_value(item["value"])
+    for verdict in payload.get("ai_verdict") or []:
+        if isinstance(verdict, dict) and verdict.get("value"):
+            verdict["value"] = cores.redact(verdict["value"])
+    # ai_assets.summary 是视觉模型/转写的自由文本: 截图里的 token、录音里念出的
+    # 证件号都会以散文形态复现, 不属资产形态, 按裸串口径整值脱敏
+    for asset in payload.get("ai_assets") or []:
+        if isinstance(asset, dict) and asset.get("summary"):
+            asset["summary"] = cores.redact(asset["summary"])
+    # details 明细段是原始命中全集, 同口径处理(资产形态保留, 裸串脱敏)
+    for values in (payload.get("details") or {}).values():
+        if isinstance(values, list):
+            for i, v in enumerate(values):
+                if isinstance(v, str):
+                    values[i] = redact_detail_value(v)
+    return payload
+
+
+# 明细/other 裸值的脱敏口径: 资产形态(URL/IPv4/IPv6, 含 jdbc 等协议串)是
+# 报告本体, 保留原样; 命中标记 ]-->: 保前缀只遮值段; 其余裸串(-r 自定义
+# 规则等无标记命中)可能是机密, hash/full 下整值脱敏
+def redact_detail_value(value):
+    cores = cores_mod()
+    if getattr(cores, "redact_mode", "none") == "none":
+        return value
+    if _URL_PATTERN.match(value) or _IP4_PATTERN.match(value) or (
+            ":" in value and _IPV6_HINT.match(value)):
+        return value
+    if "]-->:" in value:
+        head, _, val = value.partition("]-->:")
+        return head + "]-->: " + cores.redact(val.strip())
+    return cores.redact(value)
+
+
 # 键 "Name|value" 的值段脱敏(redact 模式来自 extra)
 def _redact_key(key, mode):
     if mode == "none":
@@ -279,15 +334,15 @@ def build_report_payload(meta, data, extra):
         {"value": key, "files": files} for key, files in data["other"].items()]
     payload.update(extra)  # components/permissions/shell/sniffer 等
     if getattr(cores_mod(), "redact_mode", "none") == "full":
-        payload = _deep_redact(payload)
+        payload = _deep_redact(redact_payload_values(payload))
     return payload
 
 
 # 结构化JSON报告
 def write_json_report(path, meta, data, extra):
     payload = build_report_payload(meta, data, extra)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
+    cores_mod().write_text_atomic(
+        path, json.dumps(payload, ensure_ascii=False, indent=2))
 
 
 def _group_by_rule(flat):
@@ -316,6 +371,9 @@ def write_txt_report(path, meta, data, extra):
         len(data["credentials"]), len(data["pii"]), len(data["other"])))
     lines.append("")
 
+    import libs.core as _cores
+    _rm = getattr(_cores, "redact_mode", "none")
+
     shell = extra.get("shell") or []
     lines.append("[壳检测]")
     lines.extend("  " + s for s in shell) if shell else lines.append("  未检出加固壳")
@@ -335,15 +393,21 @@ def write_txt_report(path, meta, data, extra):
     if assets:
         lines.append("[AI 资产理解] (%d)" % len(assets))
         for a in assets:
-            lines.append("  %s [%s]: %s" % (a.get("file", ""), a.get("kind", ""), a.get("summary", "")))
+            summary = a.get("summary", "")
+            if _rm != "none" and summary:
+                summary = _cores.redact(summary)
+            lines.append("  %s [%s]: %s" % (a.get("file", ""), a.get("kind", ""), summary))
         lines.append("")
 
     verdicts = extra.get("ai_verdict") or []
     if verdicts:
         lines.append("[AI 复核与调用链] (%d)" % len(verdicts))
         for v in verdicts:
+            val = v.get("value", "")
+            if _rm != "none" and val:
+                val = _cores.redact(val)
             lines.append("  %s -> %s [%s] %s" % (
-                v.get("value", ""), v.get("verdict", ""), v.get("type", ""), v.get("basis", "")))
+                val, v.get("verdict", ""), v.get("type", ""), v.get("basis", "")))
             if v.get("call_chain"):
                 lines.append("    链: %s" % v["call_chain"])
             if v.get("flows"):
@@ -370,7 +434,6 @@ def write_txt_report(path, meta, data, extra):
         lines.append("")
 
     import libs.core as _cores
-    _rm = getattr(_cores, "redact_mode", "none")
     lines.append("[敏感凭据 AK/SK] (%d)" % len(data["credentials"]))
     for key, files in data["credentials"].items():
         name, value = _split_sensitive(key)
@@ -383,16 +446,15 @@ def write_txt_report(path, meta, data, extra):
     lines.append("")
 
     if extra.get("sniffer"):
+        # 嗅探行原样输出(不脱敏): 豁免理由见 redact_payload_values 上方注释
         lines.append("[网络嗅探] (%d)" % len(extra["sniffer"]))
         for row in extra["sniffer"][:50]:
             lines.append("  " + " | ".join(str(x) for x in row))
         lines.append("")
 
     def _redact_line(line):
-        if _rm == "none" or "]-->:" not in line:
-            return line
-        head, _, value = line.partition("]-->:")
-        return head + "]-->: " + _cores.redact(value.strip())
+        # 共享口径: 资产形态保留, 标记串保前缀, 其余裸串(-r 命中等)整值脱敏
+        return redact_detail_value(line)
 
     lines.append("[明细] (按文件)")
     for file_path, results in sorted(extra.get("details", {}).items()):
@@ -400,8 +462,7 @@ def write_txt_report(path, meta, data, extra):
         for value in sorted(results):
             lines.append("      %s" % _redact_line(value))
     lines.append("")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
+    cores_mod().write_text_atomic(path, "\n".join(lines))
 
 
 # XLSX多sheet报告
@@ -455,30 +516,41 @@ def write_xlsx_report(path, meta, data, extra):
     sheet("Permissions", ("Permission",), [(p,) for p in extra.get("permissions") or []])
     sheet("Shell", ("Conclusion",), [(s,) for s in extra.get("shell") or []])
     if extra.get("sniffer"):
+        # 同 txt/json: 嗅探行整行豁免脱敏(见 redact_payload_values 上方记账注释)
         sheet("Sniffer", SNIFFER_HEADER, [tuple(r) for r in extra["sniffer"]])
+    import libs.core as _cores
+    _rm2 = getattr(_cores, "redact_mode", "none")
     assets = extra.get("ai_assets") or []
     if assets:
         sheet("AI_Assets", ("File", "Kind", "Summary"),
-              [(a.get("file", ""), a.get("kind", ""), a.get("summary", "")) for a in assets])
+              [(a.get("file", ""), a.get("kind", ""),
+                _cores.redact(a.get("summary", "")) if _rm2 != "none" and a.get("summary")
+                else a.get("summary", "")) for a in assets])
     verdicts = extra.get("ai_verdict") or []
     if verdicts:
         sheet("AI_Verdict", ("Value", "Verdict", "Type", "Basis", "Call chain", "Flows"),
-              [(v.get("value", ""), v.get("verdict", ""), v.get("type", ""),
+              [((_cores.redact(v.get("value", "")) if _rm2 != "none" and v.get("value")
+                 else v.get("value", "")),
+                v.get("verdict", ""), v.get("type", ""),
                 v.get("basis", ""), v.get("call_chain", ""), ", ".join(v.get("flows", [])))
                for v in verdicts])
     details = extra.get("details") or {}
-    import libs.core as _cores
-    _rm2 = getattr(_cores, "redact_mode", "none")
 
     def _xl_line(v):
-        if _rm2 == "none" or "]-->:" not in str(v):
-            return v
-        head, _, value = str(v).partition("]-->:")
-        return head + "]-->: " + _cores.redact(value.strip())
+        # 共享口径: 资产形态保留, 标记串保前缀, 其余裸串整值脱敏
+        return redact_detail_value(str(v))
 
     sheet("Details", ("File", "Result"),
           [(fp, _xl_line(v)) for fp, values in sorted(details.items()) for v in sorted(values)])
-    workbook.save(path)
+    # 受控落盘: 先写内存缓冲, mkstemp 归位(不用裸 save(path))
+    import io as _io
+    import tempfile as _tf
+    buf = _io.BytesIO()
+    workbook.save(buf)
+    fd, staged = _tf.mkstemp(dir=os.path.dirname(os.path.abspath(path)))
+    with os.fdopen(fd, "wb") as f:
+        f.write(buf.getvalue())
+    os.replace(staged, path)
 
 
 def _sensitive_sheet(workbook, name, flat, totals=None):

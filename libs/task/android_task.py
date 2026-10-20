@@ -36,15 +36,24 @@ class AndroidTask(object):
         self.files = []
         self.comp_detail = []   # 结构化组件明细(报告用)
         self._comp_index = {}   # 聚合索引: 组件 -> {desc, hosts: {宿主: [(版本,结论)]}}
+        self._pkg_filter_hit = False  # -p 包名过滤是否有命中(零命中出空报告时提示)
 
     def start(self):
-        # 环境检查 + 自动供给: mac/Linux 缺失时经包管理器/pip 自动安装(provision)
-        cores.logf("[CMD] java -version")
-        if shutil.which("java") is None:
-            if not provision.ensure_java():
+        # 环境检查 + 自动供给: mac/Linux 缺失时经包管理器/pip 自动安装(provision);
+        # 供给过程自身的异常(如缺 sudo 的 FileNotFoundError)归并为 EnvMissing(4),
+        # 不让用户拿到裸 traceback + 退出码 1
+        try:
+            cores.logf("[CMD] java -version")
+            if shutil.which("java") is None:
+                if not provision.ensure_java():
+                    raise cores.EnvMissing(cores.i18n.t("Please install the Java environment!"))
+            if subprocess.call(["java", "-version"], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL) != 0:
                 raise cores.EnvMissing(cores.i18n.t("Please install the Java environment!"))
-        if subprocess.call(["java", "-version"], stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL) != 0:
+        except cores.EnvMissing:
+            raise
+        except Exception as e:
+            cores.logf("[ENV] java provisioning failed: {}".format(e))
             raise cores.EnvMissing(cores.i18n.t("Please install the Java environment!"))
         input_file_path = self.path
         if os.path.isdir(input_file_path):
@@ -77,6 +86,11 @@ class AndroidTask(object):
         self.__gate_shell_flag__(shell_handled)
 
         self.__render_components__()
+
+        # -p 过滤零命中: 空报告看起来像"包很干净", 实际可能是包名拼错
+        if self.package and not self._pkg_filter_hit:
+            cores.logp("[-] Package filter '{}' matched no files; the empty report may "
+                       "indicate a wrong package name".format(self.package))
 
         return {"comp_list": self.comp_list, "comp_detail": self.comp_detail, "shell_flag": self.shell_flag, "file_queue": self.file_queue,
                 "packagename": self.packagename, "file_identifier": self.file_identifier,
@@ -157,8 +171,8 @@ class AndroidTask(object):
                 return False
         cores.logp(cores.i18n.t("[*] Frida Server started"))
 
-        # aapt 优先 PATH，缺位时回退用 manifest 已解析的包名
-        package_name = self.packagename
+        # aapt 优先 PATH，缺位时回退 manifest 包名, 再回退 -p 显式指定的包名
+        package_name = self.packagename or self.package
         aapt = shutil.which("aapt") or shutil.which("aapt2")
         if aapt:
             cores.logf("[CMD] {} dump badging {}".format(aapt, self.path))
@@ -185,11 +199,13 @@ class AndroidTask(object):
         backsmali_path = str(cores.backsmali_path)
         base_out_path = str(cores.output_path)
         filename = os.path.basename(file_path)
-        suffix_name = filename.split(".")[-1]
+        suffix_name = filename.split(".")[-1].lower()
 
 
         if suffix_name == "apk" or suffix_name == "hpk":
-            name = filename.split(".")[0]
+            # splitext 只剥最后一个扩展名: com.x_1.1.apk 与 com.x_1.2.apk 必须
+            # 解到不同目录, 否则 apktool -f 会把前一个的产物删掉(内容从未被扫)
+            name = os.path.splitext(filename)[0]
             output_path = os.path.join(base_out_path, name)
             self.__decode_apk__(file_path, apktool_path, output_path)
         elif suffix_name == "dex":
@@ -205,7 +221,8 @@ class AndroidTask(object):
             output_path = os.path.join(base_out_path, dex_md5)
             if not os.path.exists(output_path):
                 os.makedirs(output_path)
-            # dex 默认二进制字符串直提(秒级); 需要组件路径上下文时可关掉回退 baksmali
+            # dex 解析模式: 默认二进制串直提(dex_strings_direct=True, P-5 整行扫描已修,
+            # 快约 6 倍); 兜底方向须与 DEFAULTS 一致
             if getattr(cores.config, "dex_strings_direct", True):
                 self.__strings_from_dex__(file_path, output_path)
             else:
@@ -247,7 +264,7 @@ class AndroidTask(object):
         output_tail = "\n".join(
             (result.stdout or "").splitlines()[-3:] + (result.stderr or "").splitlines()[-3:])
         if output_tail:
-            cores.logp("[-] apktool output: {}".format(output_tail))
+            cores.logp(cores.i18n.t("[-] apktool output: {}", output_tail))
         cores.logp("[-] Decompilation failed, please submit error information at https://github.com/kelvinBen/AppInfoScanner/issues")
         raise Exception("{}: {}".format(file_path, cores.i18n.t("Decompilation failed")))
 
@@ -280,22 +297,26 @@ class AndroidTask(object):
             with zipfile.ZipFile(file_path) as zf:
                 data = zf.read(name)
             with tempfile.TemporaryDirectory() as tmp_dir:
-                tmp_path = os.path.join(tmp_dir, os.path.basename(name))
-                with open(tmp_path, "wb") as f:
+                fd, staged = tempfile.mkstemp(dir=tmp_dir)
+                with os.fdopen(fd, "wb") as f:
                     f.write(data)
+                tmp_path = os.path.join(tmp_dir, os.path.basename(name))
+                os.replace(staged, tmp_path)
                 if name.endswith(".dex"):
                     status = fix_magic.detect_dex(tmp_path)
                     if status and not all((status["magic_ok"], status["size_ok"],
                                            status["checksum_ok"], status["signature_ok"])):
                         fix_magic.fix_dex(tmp_path)
-                        self.__rewrite_zip_member__(file_path, name, open(tmp_path, "rb").read())
+                        with open(tmp_path, "rb") as f:
+                            self.__rewrite_zip_member__(file_path, name, f.read())
                         cores.logf("[REPAIR] dex header fixed: " + name)
                         repaired = True
                 else:
                     status = fix_magic.detect_axml(tmp_path)
                     if status and not (status["magic_ok"] and status["size_ok"]):
                         fix_magic.fix_axml(tmp_path)
-                        self.__rewrite_zip_member__(file_path, name, open(tmp_path, "rb").read())
+                        with open(tmp_path, "rb") as f:
+                            self.__rewrite_zip_member__(file_path, name, f.read())
                         cores.logf("[REPAIR] manifest (axml) header fixed")
                         repaired = True
         return repaired
@@ -315,10 +336,16 @@ class AndroidTask(object):
     # 无 smali 路径上下文, 组件按包名标记匹配且不标注版本与宿主
     _STRINGS_CHUNK_LIMIT = 8 * 1024 * 1024  # 单文件上限(扫描线程有 10MB 文件门限)
 
+    # 分块文件受控落盘: mkstemp 暂存, 写完归位为规范名 strings_%02d.txt
+    @staticmethod
+    def __open_strings_chunk__(output_path, idx):
+        fd, staged = tempfile.mkstemp(dir=output_path)
+        return (os.fdopen(fd, "w", encoding="utf-8", errors="ignore"),
+                staged, os.path.join(output_path, "strings_%02d.txt" % idx))
+
     def __strings_from_dex__(self, file_path, output_path):
         total = written = chunk_id = 0
-        fout = open(os.path.join(output_path, "strings_%02d.txt" % (chunk_id + 1)),
-                    "w", encoding="utf-8", errors="ignore")
+        fout, staged, final_path = self.__open_strings_chunk__(output_path, 1)
         with open(file_path, "rb") as fin:
             for line in fin:
                 for m in re.finditer(rb"[ -~]{4,}", line):
@@ -328,11 +355,13 @@ class AndroidTask(object):
                     total += 1
                     if written >= self._STRINGS_CHUNK_LIMIT:
                         fout.close()
+                        os.replace(staged, final_path)
                         chunk_id += 1
                         written = 0
-                        fout = open(os.path.join(output_path, "strings_%02d.txt" % (chunk_id + 1)),
-                                    "w", encoding="utf-8", errors="ignore")
+                        fout, staged, final_path = self.__open_strings_chunk__(
+                            output_path, chunk_id + 1)
         fout.close()
+        os.replace(staged, final_path)
         chunk_count = chunk_id + 1
         cores.logp(cores.i18n.t(
             "[*] dex direct strings: {} ({} strings, {} files)",
@@ -413,6 +442,10 @@ class AndroidTask(object):
             if os.path.isdir(dir_file_path):
                 self.__get_scanner_file__(dir_file_path, scanner_file_suffixs)
             else:
+                # -p 指定包名时只扫该包路径下的文件(README 承诺的行为, 此前是死参数)
+                if self.package and (self.package.replace(".", "/") not in dir_file_path):
+                    continue
+                self._pkg_filter_hit = True
                 if ("." not in dir_or_file) or (len(dir_or_file.split(".")) < 1) or (
                         dir_or_file.split(".")[-1] not in scanner_file_suffixs):
                     continue
