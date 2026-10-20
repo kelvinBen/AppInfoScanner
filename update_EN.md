@@ -4,16 +4,34 @@
 
 ### V1.0.13
 Added:
-- Added config/rules file separation: workspace now uses config.toml (personal settings) plus rules.toml (detection rule library, manually editable, same-key priority below config.toml); legacy single-file configs are split automatically with a backup kept; the init wizard writes personal settings only, laying the groundwork for rule auto-update
-- Added AI semantic review and multimodal asset understanding: multi-provider dual-protocol adapters (openai_compatible/anthropic covering OpenAI/DeepSeek/GLM/Kimi/Qwen plus local Ollama/vLLM), local models highest priority by default, ${ENV_VAR} api_key references, automatic fallback; pii/credentials hits verified at method granularity (smali-aware) with call-chain and flow conclusions written back into all three report formats; asset collection (images sent to vision, audio transcription, keyword-priority naming plus size/count budgets)
-- Added guided configuration command (init): step-by-step wizard for non-rule settings (cancel anytime, automatic backup before write-back, change summary); AI provider wizard unified with the review module (local Ollama auto-detection / cloud vendor templates / model list fetch / connectivity test)
-- Added AI Agent mode (--agent): safety defaults (sniffing forced off, --unpack rejected, English output, isolated results directory), semantic exit codes (0 ok / 1 file error / 2 shell detected / 3 timeout / 4 missing env), --redact three-level redaction (hash by default: first 8 chars + SHA256 fingerprint, full values kept only in report.json), --format json-only (pure JSON on stdout, process output to stderr), --timeout total timeout (300s default in agent mode), MD5 checkpoint resume (retry skips processed files)
-- Added MCP server (stdio): scan_app/scan_web tools exposed over the standard MCP protocol, reusing the full --agent safety defaults internally, compatible with Claude Desktop/Cursor etc.
-- Added ai_verify config section (enabled / multiple provider instances / granularity / asset budgets as a mixed table)
+- Split settings from rules: the workspace now uses config.toml (personal settings) plus rules.toml (rule library); legacy single-file configs split automatically with a backup kept
+- Added an explicit deletion shadow table ([__removed__]): list keys are removed by exact item text and dict keys by sub-key name, so tool-managed defaults can be deleted; a wrong key is reported at startup
+- Added AI semantic review and multimodal asset understanding: multi-provider dual-protocol adapters, local models preferred, ${ENV_VAR} api_key references, automatic fallback, images sent to vision and audio transcribed, verdicts written back into all three report formats
+- Added the init command: step-by-step wizard for non-rule settings, automatic backup before write-back, AI provider wizard with connectivity test
+- Added AI Agent mode (--agent): no sniffing by default (released only with --allow-sniffer plus --scope), --unpack rejected, English output, isolated results, semantic exit codes, three-level --redact, json-only stdout, total timeout, MD5 checkpoint resume
+- Added an MCP server (stdio): scan_app/scan_web over the standard protocol, reusing the full --agent safety defaults
+- Added the ai_verify config section (enabled / provider instances / granularity / asset budgets)
+
+Fixed:
+
+- Fixed agent exit codes swallowed by the daemon thread, plaintext reaching json-only stdout, startup logs polluting stdout, and empty reports on checkpoint resume
+- Fixed runaway report size: per-file hit collections reset, per-value file lists capped at 20, shape validation added to the domain list
+- Closed the redaction gap: bare strings in the other bucket, the txt details section, xlsx Details/AI_Verdict and ai_assets summaries now share one redact_detail_value policy across all four outlets
+- Fixed field-feedback batch five: iOS 32/64-bit cryptid read window, fix_magic dex version gate plus revalidation before write-back, -p zero-hit warning, _file_md5 OSError fallback, wizard crashes on invalid input and Enter misread as cancel
+- Fixed field-feedback batch six: the updater missing multicast/unspecified/reserved rejections and a declared-but-unread local_ok, atomic writes widening target permissions, 33 bare prints bypassing the stdout switch and i18n, templates rendered at the outlet turning catalog keys dead, same-second backup collisions
+- Fixed the P-5 dex direct-strings coverage regression: bare-line products are scanned whole through one reusable predicate; re-measured, the six asset buckets match baksmali item for item and direct extraction is about 6x faster, so it is the default again
+- Fixed the permanently empty sniffer peer/local addresses: the socket reference is taken before the body is read so the measured peer wins, DNS fallback carries a "(DNS resolved, not measured)" annotation, and the row gains a 10th Local IP column
+- Fixed frida auto-provision overstepping into the user's environment: presence short-circuits, version drift is reported but never overwritten, only the missing distribution is installed, plus the explicit APPINFO_SKIP_FRIDA_INSTALL gate
 
 Optimized:
-- Optimized output directory for parallel safety: out/ now uses per-run subdirectories (sample+timestamp) so multiple instances sharing one output root no longer destroy each other; dual-criteria auto pruning (keep the latest 10 or within 7 days); agent resume cache writes atomically
-- Optimized repo distribution: the unit-test suite is now local-only and no longer ships with the repository or release packages (README wording updated)
+
+- Booked the sniffer-row redaction exemption explicitly (network-side observations, not secrets extracted from the sample), pinned by both comment and test
+- Pinned urllib3>=2,<3 in the core dependencies: the measured peer address column needs urllib3 2.x
+- Consolidated update downloads behind a single safe_urlopen entry point: https + release host allowlist + post-resolution IP boundary + manual hop-by-hop redirects
+- Made every write atomic (workspace config, reports, resume cache, fix_magic output) and closed stale log handlers before rebuilding the logger
+- Added an output-outlet guard test: bare print sites and i18n template registrations must match one for one
+- out/ now uses a per-run subdirectory with automatic pruning, so parallel instances no longer destroy each other
+- The unit-test suite is now local-only and no longer ships with the repository or release packages
 
 ### V1.0.12
 Added:
@@ -26,8 +44,6 @@ Added:
 - Added direct binary string extraction for dex inputs (enabled by default, completes in seconds; can be disabled to fall back to baksmali for component path context)
 
 Fixed:
-- Fixed agent exit codes being swallowed by the daemon thread (in-thread exceptions now propagate to the main thread); json-only stdout redaction now understands the new payload structure (credentials/PII/suspected keys/AI verdict values — no more plaintext leaking through the pipe); startup logs no longer pollute json-only stdout (stream switch moved earlier); checkpoint resume now replays cached hits (report no longer an empty shell, stale cache warns prominently)
-- Fixed runaway report size: per-file hit collection reset (details section no longer a files-x-hits cartesian product, the 10M-line root cause); per-value file lists capped at 20 (json gains files_total true count; txt/xlsx counts unchanged); host shape validation added to the domain list (template fragments like "or wss"/"%1$s" rejected, sniffer queue guarded too)
 - Fixed field-feedback batch: report tool_version wrongly showed v1.0.10 (now reads program version); Authorization_Header cross-line fake credentials (backslash-s narrowed to space/tab); HK/Macau permit bare form matching ARM immediates (uppercase-only); USCC all-hex strings rejected even when checksum passes; duplicate PII entries with/without downweight annotation merged; dex direct-extract mode falls back to baksmali by default due to URL coverage regression
 - Fixed shell gate wrongly blocking --prefer-dump and --unpack success/failure fallback paths (explicit unpack works end to end for the first time); unconfirmed shell suspicion now downgrades to a warning and scanning continues
 - Fixed frida being a hard prerequisite for plain scans (only --unpack needs it); --scope file read failure now denies all sniffing

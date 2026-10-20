@@ -79,6 +79,8 @@ Do NOT use this project's techniques or code for malicious software creation, so
 | baksmali | 2.5.2-dev | Bundled tools/baksmali.jar |
 | smali | 3.0.9-dev | Built into apktool (for dex rebuilding) |
 
+- Auto-install only fills what is missing and never overwrites what is already installed: if the installed frida differs from the pins above, the tool only reports the version drift and keeps using your environment (the device-side frida-server already follows the python-side core). In managed interpreters (mise/pyenv/shared venv) set `APPINFO_SKIP_FRIDA_INSTALL=1` to disable pip auto-install entirely; the tool prints the exact command for you to run. Core dependencies also include `urllib3>=2,<3` (the measured peer address in sniffing needs urllib3 2.x)
+
 ## Directory Structure
 ```
 AppInfoScanner
@@ -189,6 +191,7 @@ Corresponds to [OPTIONS] in the basic command format. Multiple parameters can be
 -r or --rules: Temporary scan rules for file content.
 --sniffer / --no-sniffer: Enable network sniffing. Default: disabled. Use with --scope in red team scenarios.
 --scope: Authorized domain list file path (one domain or suffix per line). Only listed domains are sniffed.
+--allow-sniffer: Agent-mode-only switch (--agent). Agent mode never sniffs by default; sniffing is released only when this flag is paired with --scope, and omitting --scope aborts with an error. Using it outside agent mode is rejected as well (use --sniffer).
 --unpack: Explicitly unpack a hardened APK (pushes frida-server to device). Default: report only, no device interaction. Android only.
 --prefer-dump: Directory of already-dumped DEX files to scan directly, no device interaction. Android only.
 -n or --no-resource: Ignore all resource files including network sniffing resources (configure sniffer_filter in workspace config.toml first). Default: do not ignore.
@@ -369,6 +372,16 @@ Built-in rules are limited; not all inputs yield ideal results. Adjust rules in 
 
 - Config is in TOML format, auto-deployed to ~/Documents/AppInfoScanner/config.toml on first run, with Chinese comments. Edit directly; takes effect on next run. Delete the file and re-run to restore defaults.
 - Legacy config.py is automatically migrated to config.toml on first run after upgrade; original preserved as config.py.bak.
+- Detection rules live in a separate rules.toml (same workspace directory as config.toml, auto-deployed on first run): append items to the relevant array and upgrades keep your additions while merging newly shipped defaults; config.toml wins on same-key conflicts.
+- To remove a tool-managed default rule, do not delete the array item (the union merge restores it on upgrade). Register it in the shadow table at the end of rules.toml instead:
+
+```toml
+[__removed__]
+filter_no = ['^0\.']          # list keys: exact item text to drop
+filter_ak_map = ["Amazon_AWS_AccessKeyID"]    # dict keys: sub-key name to drop
+```
+
+  Removal wins (an item present in both the rule array and __removed__ is removed); a mistyped key or item text is reported at startup instead of failing silently.
 - TOML regex syntax: single-quoted literal strings preserve backslashes verbatim, ideal for regex rules like '.*accessKeyId.*".*?"'. Use double-quoted strings with doubled backslashes only when the rule contains single quotes.
 
 ### Configuration Items

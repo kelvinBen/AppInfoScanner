@@ -2,16 +2,34 @@
 
 ### V1.0.13
 新增:
-- 新增配置文件与规则文件分离：工作区双文件 config.toml(个人配置)与 rules.toml(检测规则库，允许手改、同键优先级低于 config.toml)，旧版单文件自动拆分迁移(原文件备份)；init 向导只写个人配置，为规则库自动更新奠定基础
-- 新增AI语义复核与多模态资产理解：多provider双协议适配(openai_compatible/anthropic，覆盖OpenAI/DeepSeek/GLM/Kimi/Qwen及Ollama/vLLM本地部署)、本地模型默认最高优先、api_key支持${ENV_VAR}引用、故障自动降级；pii/credentials命中按方法体粒度(smali感知)送检，调用链与流向结论回写报告三格式；assets图片直送vision、音频转写、命名关键词+大小数量双预算的资产采集
-- 新增init引导式配置命令：非规则层配置分步向导(每步可q取消、写回前自动备份、变更摘要)；AI provider向导与复核模块统一(本地Ollama自动探测/云厂商模板/拉取模型列表/连通性测试)
-- 新增AI Agent模式(--agent)：安全默认(强制关闭嗅探/拒绝--unpack/英文输出/结果目录隔离)、语义化退出码(0成功/1文件错误/2检测到壳/3超时/4环境缺失)、--redact三级脱敏(默认hash：前8位+SHA256指纹，完整值仅保留于report.json)、--format json-only(stdout纯JSON输出，过程信息走stderr)、--timeout总超时(agent默认300秒)、MD5断点续扫(重试跳过已处理文件)
-- 新增MCP Server(stdio)：scan_app/scan_web工具暴露为标准MCP协议，内部复用--agent全套安全默认，兼容Claude Desktop/Cursor等
-- 新增ai_verify配置节(enabled/provider多实例/granularity送检粒度/资产预算等混合表)
+- 新增配置与规则分离：工作区双文件 config.toml(个人配置) + rules.toml(规则库)，旧版单文件自动拆分迁移(保留备份)
+- 新增规则库显式删除影子表 [__removed__]：列表填元素原文、字典填子键名即可删除工具托管默认项，拼错启动即提示
+- 新增AI语义复核与多模态资产理解：多provider双协议适配、本地模型优先、api_key支持${ENV_VAR}、故障自动降级，图片送vision、音频转写，结论回写三格式报告
+- 新增init引导式配置命令：非规则层分步向导、写回前自动备份、AI provider向导与连通性测试
+- 新增AI Agent模式(--agent)：默认不嗅探(需 --allow-sniffer + --scope 双闸才放行)、拒绝--unpack、英文输出、结果目录隔离、语义化退出码、--redact三级脱敏、json-only纯JSON输出、总超时、MD5断点续扫
+- 新增MCP Server(stdio)：scan_app/scan_web按标准协议暴露，内部复用--agent安全默认
+- 新增ai_verify配置节(enabled/provider多实例/granularity/资产预算)
+
+修复:
+
+- 修复Agent模式退出码被守护线程吞掉、json-only stdout漏明文、启动日志污染stdout、断点续扫报告空壳
+- 修复报告体量失控：逐文件归集重置、每值文件清单封顶20条、域名清单增加形态校验
+- 修复脱敏四出口口径不闭环：other桶裸串、txt明细、xlsx Details/AI_Verdict、ai_assets摘要统一走redact_detail_value
+- 修复实战反馈第五批：iOS 32/64位cryptid读取窗口、fix_magic dex版本门控与写回二次校验、-p零命中警告、_file_md5异常兜底、init向导非法输入崩溃与回车误判取消
+- 修复实战反馈第六批：updater漏拦组播/未指定/保留段且local_ok只声明不读取、原子写放宽目标权限位、33处裸print绕过stdout切流与i18n、模板在出口处渲染使目录条目失效、向导备份同秒撞名丢档
+- 修复P-5 dex直提URL/域名覆盖回归：裸行产物改为整行扫描(判定收在单个可复用方法)，实测同一银行dex六桶资产形态与baksmali逐项相等且快约6倍，默认恢复直提
+- 修复嗅探对端/本地地址恒空：读完响应体前摘sock引用取实测地址，取不到退回DNS并标注"(解析所得,非实测)"，嗅探行新增第10列Local IP
+- 修复frida自动供给越权改环境：存在即放行、版本漂移只报不覆盖、只补装缺失的那件，新增APPINFO_SKIP_FRIDA_INSTALL显式闸
 
 优化:
 
-- 优化输出目录并行安全：out/ 改为每次运行独立子目录(样本名+时间戳)，多实例共用同一输出根互不破坏；双重标准自动裁剪(保留最近10个或7天内)；agent 断点续扫缓存原子写- 优化仓库分发：tests单元测试套件改为本地自测件，不再随仓库与发版包分发(README口径同步)
+- 显式记账嗅探行整行豁免脱敏(网络侧观测而非样本机密)，注释与用例双重钉住
+- 核心依赖补urllib3>=2,<3区间pin(实测地址列依赖urllib3 2.x)
+- 更新链路下载统一走safe_urlopen：https + 发行域白名单 + 解析后IP边界 + 手动逐跳重定向
+- 落盘全面原子化(工作区配置/报告/断点缓存/fix_magic写回)，logger重建前摘除旧FileHandler
+- 新增输出出口守卫用例：全仓裸print站点与i18n模板登记一一对应
+- out/改为每次运行独立子目录并自动裁剪，多实例并行不再互踩
+- 单元测试套件改为本地自测件，不再随仓库与发版包分发
 
 ### V1.0.12
 新增:
@@ -24,8 +42,6 @@
 - 新增dex二进制字符串直提模式(默认开启，秒级完成，可配置回退baksmali获取组件路径上下文)
 
 修复:
-- 修复Agent模式语义化退出码被守护线程吞掉(线程内异常回传主线程)；json-only stdout 按新 payload 结构脱敏(凭据/PII/疑似密钥/AI判定值, 管道不再漏明文)；启动期日志不再污染 json-only stdout(切流提前)；断点续扫缓存命中回放(报告不再空壳, 旧缓存显著警告)
-- 修复报告体量失控：逐文件归集重置(明细段不再变为文件数×命中数的笛卡尔积, 实测千万行级根因)；每值文件清单封顶20条(json 增 files_total 真实计数, txt/xlsx 计数口径不变)；域名清单增加形态校验(模板碎片 or wss/%1$\s 不再混入, 嗅探队列同步拦截)
 - 修复实战反馈批次：报告 tool_version 误显 v1.0.10(改读程序版本)；Authorization_Header 跨行拼接假凭据(\\s 收窄为空格/制表符)；港澳通行证裸形态误报 ARM 立即数(限大写字母)；USCC 全hex串即使过校验位也拒绝；同值 PII 带标注/不带标注双条目归并；dex 直提模式因 URL 覆盖回归默认回退 baksmali
 - 修复壳门控误拦--prefer-dump与--unpack成功/失败降级路径(显式脱壳功能首次端到端可用)；疑似未确认壳降级为警告继续扫描
 - 修复frida作为普通扫描硬前置的问题(仅--unpack需要)；--scope清单读取失败改为拒止一切嗅探

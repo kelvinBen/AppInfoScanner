@@ -73,6 +73,8 @@
 | baksmali | 2.5.2-dev | 随仓库 tools/baksmali.jar |
 | smali | 3.0.9-dev | apktool 内置(重建 dex 时使用) |
 
+- 自动安装只补缺失项、绝不覆盖已装版本：已装 frida 与上表 pin 不一致时只提示版本漂移并沿用现有环境（设备端 frida-server 本就以 python 侧 core 为基准）；受管解释器（mise/pyenv/共享 venv）可设 `APPINFO_SKIP_FRIDA_INSTALL=1` 完全禁用 pip 自动安装，工具会打印可直接复制的执行命令。核心依赖另含 `urllib3>=2,<3`（嗅探的实测对端地址需要 urllib3 2.x）
+
 ## 目录说明
 ```
 AppInfoScanner
@@ -185,6 +187,7 @@ web: 用于扫描WEB站点或者H5相关的文件内容
 -r 或者 --rules: 输入需要扫描文件内容的临时扫描规则。
 --sniffer / --no-sniffer: 开启网络嗅探功能，默认为关闭状态。红队场景下建议配合 --scope 使用。
 --scope: 指定授权域名清单文件路径(每行一个域名或后缀)，仅对名单内域名发起嗅探。
+--allow-sniffer: agent 模式(--agent)专用开关。agent 模式默认一律不发起嗅探；此开关须与 --scope 同时给出才放行，缺 --scope 直接报错退出，非 agent 模式下使用也会被拒绝(改用 --sniffer)。
 --unpack: 显式开启脱壳(检测到加固后推送frida-server到设备)。默认仅提示不动设备，防止破坏渗透现场。此参数只能在android类型下使用。
 --prefer-dump: 指定已有脱壳产物目录直接扫描，不碰设备。此参数只能在android类型下使用。
 -n 或者 --no-resource: 忽略所有的资源文件，包含网络嗅探功能中的资源文件(需要先在工作区config.toml中配置sniffer_filter相关规则)，默认为不忽略资源。
@@ -368,6 +371,16 @@ python app.py android -i C:\Users\Administrator\Desktop\Demo.apk -p "com.baidu"
 
 - 配置文件为 TOML 格式，首次运行时自动部署到用户文档目录的AppInfoScanner目录下(如 ~/Documents/AppInfoScanner/config.toml)，带中文注释说明，可直接编辑，下次运行即生效；删除该文件后重新运行即可恢复默认配置。
 - 旧版本工作区中的 config.py 会在升级后首次运行时自动迁移为 config.toml，原文件保留为 config.py.bak。
+- 检测规则库为独立文件 rules.toml(与工作区 config.toml 同目录，首次运行自动部署)：新增规则直接写进对应数组即可，升级时既保留你的新增、又自动并入代码新增项；同键以 config.toml 优先。
+- 删除工具托管的默认规则：不要直接删数组元素(升级会被并集补回来)，改为在 rules.toml 末尾登记影子表：
+
+```toml
+[__removed__]
+filter_no = ['^0\.']          # 列表键填要删的元素原文
+filter_ak_map = ["Amazon_AWS_AccessKeyID"]    # 字典键填要删的子键名
+```
+
+  删除优先级最高(同一项同时出现在规则数组与 __removed__ 时按删除处理)；键名或元素原文写错时启动会提示未命中，不会静默失效。
 - 规则写法说明：TOML 单引号字符串(字面量串)中反斜杠原样生效，适合正则规则，如 '.*accessKeyId.*".*?"'；仅当规则中包含单引号时才需要改用双引号字符串并对反斜杠双写。
 
 ### 配置项说明
