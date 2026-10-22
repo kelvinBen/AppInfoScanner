@@ -190,7 +190,7 @@ Corresponds to [OPTIONS] in the basic command format. Multiple parameters can be
 -i or --inputs: File, directory, or URL to scan (or auto-download). Wrap long paths in double quotes("). Required.
 -r or --rules: Temporary scan rules for file content.
 --sniffer / --no-sniffer: Enable network sniffing. Default: disabled. Use with --scope in red team scenarios.
---scope: Authorized domain list file path (one domain or suffix per line). Only listed domains are sniffed.
+--scope: Authorized domain list file path (one domain or suffix per line). Only listed domains are sniffed; redirects are re-checked hop by hop against the list and the resolved address, and decimal/hex IP encodings (2130706433 == 127.0.0.1) are refused.
 --allow-sniffer: Agent-mode-only switch (--agent). Agent mode never sniffs by default; sniffing is released only when this flag is paired with --scope, and omitting --scope aborts with an error. Using it outside agent mode is rejected as well (use --sniffer).
 --unpack: Explicitly unpack a hardened APK (pushes frida-server to device). Default: report only, no device interaction. Android only.
 --prefer-dump: Directory of already-dumped DEX files to scan directly, no device interaction. Android only.

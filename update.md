@@ -20,6 +20,10 @@
 - 修复P-5 dex直提URL/域名覆盖回归：裸行产物改为整行扫描(判定收在单个可复用方法)，实测同一银行dex六桶资产形态与baksmali逐项相等且快约6倍，默认恢复直提
 - 修复嗅探对端/本地地址恒空：读完响应体前摘sock引用取实测地址，取不到退回DNS并标注"(解析所得,非实测)"，嗅探行新增第10列Local IP
 - 修复frida自动供给越权改环境：存在即放行、版本漂移只报不覆盖、只补装缺失的那件，新增APPINFO_SKIP_FRIDA_INSTALL显式闸
+- 修复深度审计确认缺陷：嗅探逐跳复校--scope清单并拦十进制/十六进制IP编码(此前302可跳出清单、2130706433可打到本机回环)、iOS资源门极性写反(默认漏扫plist/js/xml/html)、断点续扫缓存按redact遮蔽且配对不再错位、脱敏就地改写导致四出口同值不同指纹、无产出静默exit 0改为报错(码1)、超时后回收apktool/baksmali子进程、fix_axml补路径穿越门与原子写回、[headers]/[data]不再丢int/bool/数组、15条裸英文提示入i18n目录
+- 修复低优先残留：out裁剪stat竞态会让启动直接失败、迁移回写丢config_version致每次启动重复迁移、isdigit收上标数字后int()崩溃、下载中途失败残留暂存文件、AK规则每文件×每规则重复编译(改线程内预编译，坏正则点名丢弃不再打死线程)、dex摘要句柄未闭；删死代码(robocopy清理分支/machine2bits/重复样本名/失效parsed.pop/web_task可变类属性)；另9条在出口处.format的用户可见消息入i18n目录
+- 修复第三轮审计确认缺陷：default_config缺import os使legacy config.py→TOML迁移每次必炸(旧设置被静默替换且永不重试)、控制字符让report.xlsx整份丢失(样本正文/远端title/模型文本三条通道都能触发)、init在规则仍写在config.toml的旧工作区会删掉用户规则、--unpack脱出的dex从未进扫描队列(frida-dexdump不带-o)、Android资产只认smali/js/xml致assets的json/html与res/raw全漏扫
+- 修复配置合并与序列化：rules.toml并入收敛到单一merge_rules_into(列表并集、__removed__按子键并集；此前浅覆盖会丢规则侧新增与删除)、含换行/制表符的值写出非法TOML(下次启动静默回落内置配置)、顶层int/bool标量TypeError、__removed__写成标量被按字符炸开且删除静默失效
 
 优化:
 
@@ -30,6 +34,11 @@
 - 新增输出出口守卫用例：全仓裸print站点与i18n模板登记一一对应
 - out/改为每次运行独立子目录并自动裁剪，多实例并行不再互踩
 - 单元测试套件改为本地自测件，不再随仓库与发版包分发
+- txt嗅探明细不再截50行(与json/xlsx同量)，嗅探title改非贪婪并截512，嗅探序号在进度锁内取号避免重复
+- 发布包MD5提取兼容大写十六进制，且只在单一zip发布包时从release body挂载哈希(asset对象无body字段，恒不命中的取法已删)
+- AI向导的模型列表探测禁自动重定向(携带api_key的请求不再被跳转带出授权边界)
+- AI复核异常不再赔上三份报告(base_task兜底 + content/priority/flows形状容错)；组件版本比较剥v前缀；域名桶折叠大小写与尾点；裸localhost:port归入回环桶并保留端口与adb reverse建议；json的credentials/pii/other补files_total与xlsx同口径
+- iOS支持目录输入(逐个认Mach-O头)与非Payload根的IPA；同名不同路径的APK解到互不覆盖的独立目录；--unpack产物落out/unpacked/<包名>/并直接进扫描队列
 
 ### V1.0.12
 新增:
