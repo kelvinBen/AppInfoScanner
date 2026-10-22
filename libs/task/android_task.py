@@ -74,14 +74,14 @@ class AndroidTask(object):
             # frida 仅是显式脱壳的前置条件, 缺失时降级静态扫描而不阻断任务
             cores.logf("[CMD] frida --version")
             if shutil.which("frida") is None and not provision.ensure_frida():
-                cores.logp("[-] Frida environment missing; unpack skipped, continuing with static scan")
+                cores.logp(cores.i18n.t("[-] Frida environment missing; unpack skipped, continuing with static scan"))
             elif not self.__android_unpack__():
                 cores.logp(cores.i18n.t(
                     "[*] Unpack failed, continuing with static scan of decoded artifacts"))
             shell_handled = True
         elif self.shell_confirmed:
-            cores.logp("[!] Shell confirmed but --unpack not specified; skipping device interaction")
-            cores.logp("[*] Tip: rerun with --unpack to unpack, or --prefer-dump <dir> to scan existing DEX dumps")
+            cores.logp(cores.i18n.t("[!] Shell confirmed but --unpack not specified; skipping device interaction"))
+            cores.logp(cores.i18n.t("[*] Tip: rerun with --unpack to unpack, or --prefer-dump <dir> to scan existing DEX dumps"))
 
         self.__gate_shell_flag__(shell_handled)
 
@@ -89,8 +89,8 @@ class AndroidTask(object):
 
         # -p 过滤零命中: 空报告看起来像"包很干净", 实际可能是包名拼错
         if self.package and not self._pkg_filter_hit:
-            cores.logp("[-] Package filter '{}' matched no files; the empty report may "
-                       "indicate a wrong package name".format(self.package))
+            cores.logp(cores.i18n.t("[-] Package filter '{}' matched no files; the empty report may "
+                       "indicate a wrong package name", self.package))
 
         return {"comp_list": self.comp_list, "comp_detail": self.comp_detail, "shell_flag": self.shell_flag, "file_queue": self.file_queue,
                 "packagename": self.packagename, "file_identifier": self.file_identifier,
@@ -100,7 +100,7 @@ class AndroidTask(object):
     # 仅"已确认壳且未处置"保留中止(base_task 的遗留闸门只应拦这一种)
     def __gate_shell_flag__(self, shell_handled):
         if self.shell_flag and not self.shell_confirmed:
-            cores.logp("[!] Shell suspected but unconfirmed; continuing scan, results may be incomplete")
+            cores.logp(cores.i18n.t("[!] Shell suspected but unconfirmed; continuing scan, results may be incomplete"))
             self.shell_flag = False
         elif self.shell_flag and shell_handled:
             self.shell_flag = False
@@ -119,11 +119,11 @@ class AndroidTask(object):
             cores.logp(cores.i18n.t("[*] Falling back to static scan of shell payload"))
             return False
         except FileNotFoundError as e:
-            cores.logp("[-] Unpack tool missing: {}".format(e))
+            cores.logp(cores.i18n.t("[-] Unpack tool missing: {}", e))
             cores.logp(cores.i18n.t("[*] Falling back to static scan of shell payload"))
             return False
         except Exception as e:
-            cores.logp("[-] Unpack failed: {}".format(e))
+            cores.logp(cores.i18n.t("[-] Unpack failed: {}", e))
             cores.logp(cores.i18n.t("[*] Falling back to static scan of shell payload"))
             return False
 
@@ -131,7 +131,7 @@ class AndroidTask(object):
     def __unpack_pipeline__(self):
         adb_path = provision.ensure_adb()
         if not adb_path:
-            cores.logp("[-] adb not available, cannot unpack")
+            cores.logp(cores.i18n.t("[-] adb not available, cannot unpack"))
             return False
         timeout = self.UNPACK_TIMEOUT
         device_tmp_dir = "/data/local/tmp"
@@ -182,16 +182,28 @@ class AndroidTask(object):
             if match:
                 package_name = match.group(1)
         if not package_name:
-            cores.logp("[-] Cannot determine package name for frida-dexdump")
+            cores.logp(cores.i18n.t("[-] Cannot determine package name for frida-dexdump"))
             return False
         cores.logp(package_name)
 
-        cores.logf("[CMD] frida-dexdump -U -f {}".format(package_name))
-        if subprocess.call(["frida-dexdump", "-U", "-f", package_name],
+        # 产物必须落在受控目录并立刻进扫描队列: 不带 -o 时 frida-dexdump 写进
+        # CWD/<package>/, 报告仍来自壳 stub, 只留下一堆从未被扫描的 dex
+        dump_dir = os.path.join(str(cores.output_path), "unpacked",
+                                package_name or os.path.basename(str(self.path)))
+        os.makedirs(dump_dir, exist_ok=True)
+        cores.logf("[CMD] frida-dexdump -U -f {} -o {}".format(package_name, dump_dir))
+        if subprocess.call(["frida-dexdump", "-U", "-f", package_name, "-o", dump_dir],
                            timeout=timeout * 2) != 0:
             cores.logp(cores.i18n.t(
                 "[-] frida-dexdump failed (target process may be killed by anti-debug)"))
             return False
+        dumped = [name for name in os.listdir(dump_dir)
+                  if name.lower().endswith(".dex")]
+        if not dumped:
+            cores.logp(cores.i18n.t("[!] frida-dexdump produced no DEX under {}", dump_dir))
+            return False
+        cores.logp(cores.i18n.t("[*] Unpacked DEX: {} files, scanning {}", len(dumped), dump_dir))
+        self.__decode_dir__(dump_dir)
         return True
 
     def __decode_file__(self, file_path):
@@ -205,17 +217,17 @@ class AndroidTask(object):
         if suffix_name == "apk" or suffix_name == "hpk":
             # splitext 只剥最后一个扩展名: com.x_1.1.apk 与 com.x_1.2.apk 必须
             # 解到不同目录, 否则 apktool -f 会把前一个的产物删掉(内容从未被扫)
-            name = os.path.splitext(filename)[0]
+            # 同名不同路径的两个样本也一样会撞, 所以再带上输入路径的短摘要
+            name = "{}_{}".format(
+                os.path.splitext(filename)[0],
+                hashlib.md5(str(os.path.abspath(file_path)).encode("utf-8")).hexdigest()[:8])
             output_path = os.path.join(base_out_path, name)
             self.__decode_apk__(file_path, apktool_path, output_path)
         elif suffix_name == "dex":
-            f = open(file_path, 'rb')
             md5_obj = hashlib.md5()
-            while True:
-                r = f.read(1024)
-                if not r:
-                    break
-                md5_obj.update(r)
+            with open(file_path, 'rb') as f:
+                for chunk in iter(lambda: f.read(1024), b""):
+                    md5_obj.update(chunk)
             dex_md5 = md5_obj.hexdigest().lower()
             self.file_identifier.append(dex_md5)
             output_path = os.path.join(base_out_path, dex_md5)
@@ -247,9 +259,9 @@ class AndroidTask(object):
         attempts = 0
         while True:
             cores.logf("[CMD] java -jar {} d -f {} -o {}".format(apktool_path, file_path, output_path))
-            result = subprocess.run(
+            result = cores.run_child(
                 ["java", "-jar", apktool_path, "d", "-f", file_path, "-o", output_path],
-                capture_output=True, text=True)
+                capture=True)
             if result.returncode == 0:
                 self.__shell_test__(output_path)
                 self.__scanner_file_by_apktool__(output_path)
@@ -265,7 +277,7 @@ class AndroidTask(object):
             (result.stdout or "").splitlines()[-3:] + (result.stderr or "").splitlines()[-3:])
         if output_tail:
             cores.logp(cores.i18n.t("[-] apktool output: {}", output_tail))
-        cores.logp("[-] Decompilation failed, please submit error information at https://github.com/kelvinBen/AppInfoScanner/issues")
+        cores.logp(cores.i18n.t("[-] Decompilation failed, please submit error information at https://github.com/kelvinBen/AppInfoScanner/issues"))
         raise Exception("{}: {}".format(file_path, cores.i18n.t("Decompilation failed")))
 
     def __repair_apk__(self, file_path):
@@ -385,7 +397,8 @@ class AndroidTask(object):
     # 分解dex: baksmali返回非零不等于无产物(依赖错误只影响部分类), 有smali就继续扫
     def __decode_dex__(self, file_path, backsmali_path, output_path):
         cores.logf("[CMD] java -jar {} d {} -o {}".format(backsmali_path, file_path, output_path))
-        result = subprocess.call(["java", "-jar", backsmali_path, "d", file_path, "-o", output_path])
+        result = cores.run_child(
+            ["java", "-jar", backsmali_path, "d", file_path, "-o", output_path]).returncode
         if result == 0:
             self.__get_scanner_file__(output_path)
             return
@@ -393,18 +406,19 @@ class AndroidTask(object):
         cores.logp(cores.i18n.t("[*] Decompilation failed, trying fix_magic repair..."))
         if self.__repair_dex_file__(file_path):
             cores.logp(cores.i18n.t("[*] Repair applied, retrying decompilation"))
-            result = subprocess.call(["java", "-jar", backsmali_path, "d", file_path, "-o", output_path])
+            result = cores.run_child(
+            ["java", "-jar", backsmali_path, "d", file_path, "-o", output_path]).returncode
             if result == 0:
                 self.__get_scanner_file__(output_path)
                 return
         # 修复无效或重试仍失败: 检查是否有部分产物(依赖错误只影响部分类)
         if os.path.isdir(output_path) and any(
                 name.endswith(".smali") for _, _, files in os.walk(output_path) for name in files):
-            cores.logp("[!] Partial decompilation succeeded (some classes may have dependency errors)")
+            cores.logp(cores.i18n.t("[!] Partial decompilation succeeded (some classes may have dependency errors)"))
             self.__get_scanner_file__(output_path)
         else:
             cores.logp(
-                "[-] Decompilation failed, please submit error information at https://github.com/kelvinBen/AppInfoScanner/issues")
+                cores.i18n.t("[-] Decompilation failed, please submit error information at https://github.com/kelvinBen/AppInfoScanner/issues"))
             raise cores.TaskError("{}: {}".format(file_path, cores.i18n.t("Decompilation failed")))
 
     # 修复独立dex文件的头部(魔数/大小/校验和), 脱壳产物常见损坏
@@ -426,8 +440,12 @@ class AndroidTask(object):
             if not os.path.isdir(file_path):
                 continue
 
-            if "smali" in file_name or "assets" in file_name:
-                scanner_file_suffixs = ["smali", "js", "xml"]
+            # assets 是应用自管文件(json/html/txt 常埋接口与密钥), res/unknown 是
+            # apktool 归不进代码目录的杂项; 只走 smali/assets 会让真实样本里
+            # 318 个资产文件只入队 3 个
+            if "smali" in file_name or "assets" in file_name or file_name in ("res", "unknown"):
+                scanner_file_suffixs = ["smali", "js", "xml", "json", "html", "htm",
+                                        "txt", "plist", "yaml", "yml", "ini", "conf"]
                 if cores.resource_flag:
                     scanner_file_suffixs = ["smali"]
                 self.__get_scanner_file__(file_path, scanner_file_suffixs)
@@ -513,7 +531,7 @@ class AndroidTask(object):
         if not segs or len(segs) > 4:
             return False
         for s in segs:
-            if not s.isdigit() or len(s) > 3 or int(s) > 999:
+            if not s.isdecimal() or len(s) > 3 or int(s) > 999:
                 return False
         return int(segs[0]) <= 20
 
@@ -559,8 +577,10 @@ class AndroidTask(object):
     # 语义化版本比较: a < b 返回 True
     @staticmethod
     def __version_lt__(a, b):
-        pa = [int(x) for x in a.split(".") if x.isdigit()]
-        pb = [int(x) for x in b.split(".") if x.isdigit()]
+        # 先剥 v/V 前缀: "v1.2.83" 直接按段过滤会把首段 "v1" 丢掉, 变成 [2,83] 与
+        # [1,2,83] 错位比较, 已修复的版本会被判成"受影响"
+        pa = [int(x) for x in str(a).lstrip("vV").split(".") if x.isdecimal()]
+        pb = [int(x) for x in str(b).lstrip("vV").split(".") if x.isdecimal()]
         for i in range(max(len(pa), len(pb))):
             va = pa[i] if i < len(pa) else 0
             vb = pb[i] if i < len(pb) else 0

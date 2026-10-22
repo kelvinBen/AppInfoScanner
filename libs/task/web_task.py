@@ -10,9 +10,6 @@ import libs.core as cores
 
 
 class WebTask(object):
-    thread_list = []
-    value_list = []
-    result_dict = {}
 
     def __init__(self, path):
         self.path = path

@@ -68,11 +68,19 @@ def __prune_out_runs__(out_root, keep=None, days=None):
                     if os.path.isdir(os.path.join(out_root, name))]
     except OSError:
         return
-    run_dirs.sort(key=os.path.getmtime, reverse=True)
+    stamped = []
+    for run_dir in run_dirs:
+        # mtime 一次性摘取: 并行实例随时会裁掉某个 run 目录, 排序键或循环里再 stat
+        # 会把 FileNotFoundError 抛出 init(), 启动直接失败
+        try:
+            stamped.append((os.path.getmtime(run_dir), run_dir))
+        except OSError:
+            continue
+    stamped.sort(reverse=True)
     cutoff = now - days * 86400
     removed = 0
-    for idx, run_dir in enumerate(run_dirs):
-        if idx < keep or os.path.getmtime(run_dir) >= cutoff:
+    for idx, (run_mtime, run_dir) in enumerate(stamped):
+        if idx < keep or run_mtime >= cutoff:
             continue
         try:
             shutil.rmtree(run_dir)
@@ -143,6 +151,46 @@ def write_text_atomic(path, text):
         f.write(text)
     os.chmod(staged, mode)
     os.replace(staged, path)
+
+
+# 外部命令子进程登记: 总超时只能杀主进程, 已派生的 java(apktool/baksmali) 会变成孤儿
+# 继续吃 CPU 并留下半截解码树(实测 --timeout 2 打断后 java pid 仍存活)
+_children = []
+
+
+def kill_children():
+    import signal
+    for proc in list(_children):
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+
+def run_child(cmd, capture=False):
+    """在独立进程组里跑外部命令并等它结束, 返回 CompletedProcess 形态对象。
+
+    start_new_session 是为了能被整组回收: 子进程自成进程组, kill_children()
+    连它自己起的子孙一起杀, 不依赖被杀方配合。
+    """
+    kwargs = {"start_new_session": True}
+    if capture:
+        kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.Popen(cmd, **kwargs)
+    _children.append(proc)
+    try:
+        if capture:
+            stdout, stderr = proc.communicate()
+        else:
+            stdout = stderr = None
+            proc.wait()
+    finally:
+        if proc in _children:
+            _children.remove(proc)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def init_logger(log_path):
@@ -342,9 +390,6 @@ class Bootstrapper(object):
         history_path = os.path.join(default_out_root, "history")
 
         if platform.system() == "Windows":
-            machine2bits = {'AMD64': 64, 'x86_64': 64, 'i386': 32, 'x86': 32}
-            machine2bits.get(platform.machine())
-
             if platform.machine() == 'i386' or platform.machine() == 'x86':
                 strings_path = os.path.join(tools_dir, "strings.exe")
             else:
@@ -361,7 +406,6 @@ class Bootstrapper(object):
         aapt_apth = os.path.join(unpacker_dir, "aapt.exe")
         download_path = os.path.join(out_dir, "download")
         # 结果产物集中到 result/<样本名>_<时间戳>/ 子目录，多任务互不覆盖
-        sample_name = __sanitize_sample_name__(inputs)
         result_dir = os.path.join(out_dir, "result",
                                   "%s_%s" % (sample_name, create_time))
         # 日志跟随 -o 输出目录: 排障时用户只需要看一处, 不用翻工作区和 -o 两处
@@ -466,11 +510,7 @@ class Bootstrapper(object):
             if os.path.exists(workspace_rules):
                 with open(workspace_rules, "rb") as f:
                     rules_parsed = tomllib.load(f)
-                for key, value in rules_parsed.items():
-                    if key not in parsed:
-                        parsed[key] = value
-                    elif isinstance(value, dict) and isinstance(parsed[key], dict):
-                        parsed[key] = {**value, **parsed[key]}
+                default_config.merge_rules_into(parsed, rules_parsed)
             # 版本检查与自动迁移
             cfg_ver = parsed.get("config_version", "1.0.10")  # 无版本字段视为早期版本
             if default_config.version_lt(cfg_ver, default_config.CONFIG_VERSION):
@@ -480,7 +520,7 @@ class Bootstrapper(object):
                     # 有迁移变更时回写 config.toml(保留用户自定义 + 更新版本号)。dict 子键
                     # 判据是「不是 rules 侧带进来的」而非「在快照里」——迁移改名/新增的自有
                     # 子键仍要落盘; 全被滤掉时不收键, 避免写出裸空表小节。
-                    own = {}
+                    own = {"config_version": default_config.CONFIG_VERSION}
                     for k in own_keys:
                         if k == "config_version":
                             continue
@@ -534,7 +574,6 @@ class Bootstrapper(object):
                     workspace_rules,
                     "# 检测规则库(工具托管, 16-3 自动更新目标); 允许手改, 同键优先级低于 config.toml\n"
                     + default_config.dump_config(rules))
-                parsed.pop("config_version", None)
                 write_text_atomic(workspace_toml, default_config.dump_config(personal))
                 logp(i18n.t(
                     "[*] Split rules {} keys -> rules.toml (config backup: {})",
@@ -546,19 +585,5 @@ class Bootstrapper(object):
                     + default_config.generate_rules_toml())
                 logp(i18n.t("[*] Deploy rules to workspace: {}", workspace_rules))
         except Exception as e:
-            logp("[-] Split rules failed ({}), deploy default rules.toml".format(e))
+            logp(i18n.t("[-] Split rules failed ({}), deploy default rules.toml", e))
             write_text_atomic(workspace_rules, default_config.generate_rules_toml())
-
-    def __removed_dirs_cmd__(self, output_path):
-        files = os.listdir(output_path)
-        for file in files:
-            new_dir = os.path.join(output_path, "newdir")
-            old_dir = os.path.join(output_path, file)
-            if not os.path.exists(new_dir):
-                os.makedirs(new_dir)
-            os.chdir(output_path)
-            # 使用参数列表调用 robocopy，避免路径含空格时破坏命令；
-            # robocopy 的返回码为位掩码，< 8 均表示清理成功
-            subprocess.run(["robocopy", new_dir, old_dir, "/purge"])
-            os.removedirs(new_dir)
-            os.removedirs(old_dir)

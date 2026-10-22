@@ -7,7 +7,7 @@
 from queue import Queue
 import libs.core as cores
 from libs.core.net import NetThreads
-from libs.core.report import extract_host, sniff_allowed, host_valid
+from libs.core.report import extract_host, sniff_allowed, host_valid, scope_match
 
 
 class NetTask(object):
@@ -73,16 +73,11 @@ class NetTask(object):
                     if not sniffable:
                         self.skipped_sniff += 1
                         cores.logf("[SNIFF-SKIP] internal address: " + result)
-                    elif self.scope_domains is not None:
+                    elif not scope_match(host, self.scope_domains):
                         # 授权 scope 过滤: 域名或其父域必须在清单内
-                        host_labels = host.lower().split(".")
-                        in_scope = any(
-                            ".".join(host_labels[i:]) in self.scope_domains
-                            for i in range(len(host_labels)))
-                        if not in_scope:
-                            sniffable = False
-                            self.skipped_sniff += 1
-                            cores.logf("[SNIFF-SKIP] out of scope: " + result)
+                        sniffable = False
+                        self.skipped_sniff += 1
+                        cores.logf("[SNIFF-SKIP] out of scope: " + result)
                     # 域名形态校验: 模板碎片(or wss/%1$s)不发嗅探请求
                     if sniffable and host_valid(host) and not(
                             cores.resource_flag and url_suffix in sniffer_filter_suffix):
@@ -110,7 +105,9 @@ class NetTask(object):
     def __start_threads__(self, rows):
         for threadID in range(0, self.threads):
             name = "Thread - " + str(threadID)
-            thread = NetThreads(threadID, name, self.domain_queue, rows)
+            # 清单下发到线程: 跳转目标同样要复校, 不能只靠入队那一次判断
+            thread = NetThreads(threadID, name, self.domain_queue, rows,
+                                scope_domains=self.scope_domains)
             thread.start()
             self.thread_list.append(thread)
 

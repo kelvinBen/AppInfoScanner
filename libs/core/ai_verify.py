@@ -31,7 +31,12 @@ def providers():
             continue
         base = p.get("base_url", "")
         default_prio = 0 if any(h in base for h in _LOCAL_HOSTS) else 100
-        items.append((int(p.get("priority", default_prio)), name, p))
+        try:
+            prio = int(p.get("priority", default_prio))
+        except (TypeError, ValueError):
+            # 配置里写 priority = "1" 是用户数据, 不能因此让整条 provider 列表构建崩掉
+            prio = default_prio
+        items.append((prio, name, p))
     return [(name, p) for _, name, p in sorted(items, key=lambda t: (t[0], t[1]))]
 
 
@@ -71,7 +76,7 @@ def chat(provider_cfg, prompt, capability="text", max_tokens=1024):
               "messages": [{"role": "user", "content": prompt}]},
         timeout=timeout)
     resp.raise_for_status()
-    return resp.json()["choices"][0]["message"]["content"]
+    return _content_text(resp.json())
 
 
 # 带故障降级的调用: 按 providers 顺序逐个尝试, 全部失败返回 (None, None)
@@ -176,7 +181,7 @@ def chat_image(provider_cfg, prompt, image_path):
             {"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (media, data)}}]}]},
         timeout=timeout)
     resp.raise_for_status()
-    return resp.json()["choices"][0]["message"]["content"]
+    return _content_text(resp.json())
 
 
 # 音频转写(openai_compatible /audio/transcriptions; anthropic 无音频协议跳过)
@@ -342,8 +347,35 @@ def parse_verdicts(text):
                         "type": str(item.get("type", "")),
                         "basis": str(item.get("basis", "")),
                         "call_chain": str(item.get("call_chain", "")),
-                        "flows": [str(x) for x in item.get("flows", []) if x]})
+                        "flows": [str(x) for x in _as_list(item.get("flows", [])) if x]})
     return out
+
+
+def _as_list(value):
+    # flows 写成字符串时不能按字符迭代(报告里会渲染成 "n, e, t, w")
+    if isinstance(value, str):
+        return [value]
+    return value if isinstance(value, (list, tuple)) else [value] if value else []
+
+
+def _content_text(payload):
+    """取 message.content 并保证返回 str: 部分 provider(vLLM 多段/多模态)给的是 list/dict,
+    直接交给下游正则会在报告写出前抛 TypeError, 三份报告一起没了。"""
+    try:
+        content = payload["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for seg in content:
+            if isinstance(seg, dict) and seg.get("text"):
+                parts.append(str(seg["text"]))
+            elif isinstance(seg, str):
+                parts.append(seg)
+        return "\n".join(parts)
+    return "" if content is None else str(content)
 
 
 # 复核入口: 未启用或无 provider 静默返回空; 分批调用带懒降级; 送检内容不写日志

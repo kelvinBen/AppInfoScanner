@@ -20,6 +20,7 @@ import sys
 import zlib
 import shutil
 import hashlib
+import tempfile
 
 DEX_MAGIC = b"dex\n035\x00"
 ZIP_MAGIC = b"PK\x03\x04"
@@ -133,6 +134,26 @@ def backup(path):
         _out("[*] Backup saved: {}".format(bak))
 
 
+# 原子写回: 整包重写(dex/axml)若中途失败会留下半截文件, 下一次 detect/解码都读到损坏产物;
+# 目标已存在时沿用原权限位(与 cores.write_text_atomic 同口径)
+def atomic_write_bytes(path, data):
+    mode = 0o644
+    try:
+        mode = os.stat(path).st_mode & 0o7777
+    except OSError:
+        pass
+    fd, staged = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(staged, mode)
+        os.replace(staged, path)
+    except OSError:
+        if os.path.exists(staged):
+            os.unlink(staged)
+        raise
+
+
 def fix_dex(path):
     """按实际文件内容重写 dex 头的魔数、file_size、header_size、endian_tag、checksum、signature 六个字段。"""
     # 路径门: 拒绝含 .. 段的入参(CLI 与库调用同一口径, 库侧传 temp 路径不受影响)
@@ -156,8 +177,7 @@ def fix_dex(path):
     content[40:44] = (0x12345678).to_bytes(4, "little")               # endian_tag (小端固定值)
     content[12:32] = hashlib.sha1(content[32:]).digest()              # signature
     content[8:12] = zlib.adler32(content[12:]).to_bytes(4, "little")  # checksum
-    import pathlib
-    pathlib.Path(path).write_bytes(content)  # 受控写回: 不用裸 open(path, "wb")
+    atomic_write_bytes(path, content)
     _out("[+] dex header rewritten: magic/file_size/header_size/endian_tag/signature/checksum")
     detect(path)
     return True
@@ -194,6 +214,11 @@ def fix_axml(path):
     AXML 无 checksum/signature 字段；其余内部块 (字符串池/命名空间/元素) 不在
     修复范围内 —— 若这些块本身损坏，重写文件头也无法恢复。
     """
+    # 路径门: 与 fix_dex/fix_zip 同口径, 缺这道门时 `fix axml ../../x` 会改写仓库外的文件
+    checked = resolve_path(path)
+    if checked is None:
+        return False
+    path = checked
     with open(path, "rb") as f:
         content = bytearray(f.read())
     if len(content) < AXML_HEADER_SIZE:
@@ -202,8 +227,7 @@ def fix_axml(path):
     backup(path)
     content[0:4] = AXML_MAGIC                                   # type=0x0003 + headerSize=0x0008
     content[4:8] = len(content).to_bytes(4, "little")           # 文件总大小
-    import pathlib
-    pathlib.Path(path).write_bytes(content)  # 受控写回: 不用裸 open(path, "wb")
+    atomic_write_bytes(path, content)
     _out("[+] axml header rewritten: magic/file_size")
     detect(path)
     return True

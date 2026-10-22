@@ -26,6 +26,7 @@ class DownloadThreads(threading.Thread):
         self.file_name = file_name
 
     def __requset__(self):
+        staged = None  # 暂存文件: 中途异常要清掉, 否则残料永久堆在 download/
         try:
             session = requests.Session()
             session.mount('http://', HTTPAdapter(max_retries=3))
@@ -66,6 +67,7 @@ class DownloadThreads(threading.Thread):
                                         "[*] Download progress: {}", tip))
                         f.close()
                     os.replace(staged, self.cache_path)
+                    staged = None
                 else:
                     html = resp.text
                     fd, staged = tempfile.mkstemp(dir=str(cores.download_path))
@@ -73,8 +75,14 @@ class DownloadThreads(threading.Thread):
                         f.write(html)
                         f.close()
                     os.replace(staged, self.cache_path)
+                    staged = None
                 cores.download_flag = True
         except Exception as e:
+            if staged and os.path.exists(staged):
+                try:
+                    os.unlink(staged)
+                except OSError:
+                    pass
             cores.logp(cores.i18n.t("[-] Download failed ({}): {}", self.url, e))
             raise
 

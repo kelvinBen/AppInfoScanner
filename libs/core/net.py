@@ -4,6 +4,7 @@
 # Github: https://github.com/kelvinBen/AppInfoScanner
 # Gitee: https://gitee.com/kelvin_ben/AppInfoScanner
 import re
+import socket
 import time
 import threading
 from queue import Empty
@@ -11,21 +12,24 @@ from urllib.parse import urljoin
 
 import requests
 import libs.core as cores
-from libs.core.report import sniff_allowed, extract_host
+from libs.core.report import sniff_allowed, extract_host, scope_match
 
 
 class NetThreads(threading.Thread):
+    # 跨线程共享的行锁: rows 由所有嗅探线程 append(每线程各一把锁不构成互斥)
+    _rows_lock = threading.Lock()
 
-    def __init__(self, threadID, name, domain_queue, rows):
+    def __init__(self, threadID, name, domain_queue, rows, scope_domains=None):
         threading.Thread.__init__(self)
         self.name = name
         self.threadID = threadID
-        self.lock = threading.Lock()
         self.domain_queue = domain_queue
+        # 授权清单: 逐跳都要复校, 只在入队时判会让 302 跳出清单
+        self.scope_domains = scope_domains
         # xlsx 的生成收敛到 report 模块，这里只收集行数据
         self.rows = rows
 
-    def __get_Http_info__(self, threadLock):
+    def __get_Http_info__(self):
         # 直接依赖 get 超时退出：empty()+get 的组合在多线程抢最后一件时会抛
         # Empty 打死线程(parses.py 已同口径修复)
         while True:
@@ -39,11 +43,13 @@ class NetThreads(threading.Thread):
             result = self.__get_request_result__(url_ip)
             with cores._progress_lock:
                 cores.sniff_done += 1
+                # 序号必须在锁内取: 锁外读会让两个线程拿到同一个 Number
+                seq = cores.sniff_done
             cores.progress(cores.i18n.t(
-                "[*] Sniffing: {} done, current {}", cores.sniff_done, url_ip))
+                "[*] Sniffing: {} done, current {}", seq, url_ip))
             if result != "error":
                 # 10 列: 第九列 Finger 是上游遗留占位, 新增第十列本地源地址
-                row = [cores.sniff_done, url_ip, domain, "", "", "", "", "", "", ""]
+                row = [seq, url_ip, domain, "", "", "", "", "", "", ""]
                 if result != "timeout":
                     row[3] = result["status"]
                     row[4] = result["des_ip"]
@@ -51,16 +57,16 @@ class NetThreads(threading.Thread):
                     row[6] = result["title"]
                     row[7] = result["cdn"]
                     row[9] = result["sou_ip"]
-                if self.lock.acquire(True):
+                # rows 由所有嗅探线程共用, 每线程各一把锁互不到; append 单独是原子的,
+                # 用类级锁是为了和"编号+落行"这一对操作保持同序
+                with NetThreads._rows_lock:
                     self.rows.append(row)
-                    self.lock.release()
 
-    # 出口边界: 仅 http/https 且目标 host 过嗅探护栏; 重定向目标额外查解析后 IP
-    # (私网/环回/链路本地/保留段一律拒绝), 防 302 借内网域名绕过字面量护栏。
-    @staticmethod
-    def __guard_target__(url, resolve=False):
+    # 出口边界(每一跳都过): 仅 http/https、host 过内网字面量护栏、在授权清单内,
+    # 且解析后的真实 IP 不落私网/环回/链路本地/保留段——字面量护栏只认四段点分,
+    # 十进制/十六进制编码与公网域名 302 到内网都靠这一层兜住
+    def __guard_target__(self, url):
         import ipaddress
-        import socket
         from urllib.parse import urlparse
         parsed = urlparse(str(url))
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -68,20 +74,26 @@ class NetThreads(threading.Thread):
         host = extract_host(url)
         if not sniff_allowed(host):
             raise OSError("blocked non-sniffable target: {}".format(url))
-        if resolve and not re.match(r"^(?:\d{1,3}\.){3}\d{1,3}$", host):
+        if not scope_match(host, self.scope_domains):
+            raise OSError("blocked out-of-scope target: {}".format(url))
+        if re.match(r"^(?:\d{1,3}\.){3}\d{1,3}$", host):
+            try:
+                ips = [ipaddress.ip_address(host)]
+            except ValueError:
+                raise OSError("blocked malformed ip literal: {}".format(host))
+        else:
             infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
-            for info in infos:
-                ip = ipaddress.ip_address(info[4][0])
-                if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
-                    raise OSError("redirect target resolves to non-public ip: {} -> {}".format(
-                        host, ip))
+            ips = [ipaddress.ip_address(info[4][0]) for info in infos]
+        for ip in ips:
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+                raise OSError("target resolves to non-public ip: {} -> {}".format(host, ip))
 
     # 重定向逐跳跟随且逐跳过出口护栏: 只看原始 URL 会被公网域名 302 到
-    # 内网/169.254 元数据端点的手法绕过自家边界
+    # 内网/169.254 元数据端点或清单外域名绕过授权边界
     def __follow_guarded__(self, url, timeout=5, max_hops=5):
         current = url
         for hop in range(max_hops):
-            self.__guard_target__(current, resolve=(hop > 0))
+            self.__guard_target__(current)
             rsp = requests.get(current, timeout=timeout, stream=True,
                                allow_redirects=False)
             if not (rsp.is_redirect or rsp.is_permanent_redirect):
@@ -98,7 +110,6 @@ class NetThreads(threading.Thread):
     # 归还池子, 退回解析值时双栈/CDN 轮转下往往不是本次连上的 IP。解析只查地址不建连。
     @staticmethod
     def __link_addresses__(sock, host):
-        import socket
         des_ip = sou_ip = ""
         measured = False
         if sock is not None:
@@ -171,9 +182,11 @@ class NetThreads(threading.Thread):
                         sock.close()
                     except OSError:
                         pass
-                title = re.findall('<title>(.+)</title>', html)
+                # 非贪婪取第一个 title(贪婪 (.+) 在单行页面会跨到最后一个 </title>,
+                # 实测 5KB 页面整段 5031 字符入表), 再按候选口径截断
+                title = re.findall('<title[^>]*>(.*?)</title>', html, re.S)
                 if title:
-                    result["title"] = title[0]
+                    result["title"] = title[0].strip()[:512]
                 return result
         except requests.exceptions.InvalidURL:
             return "error"
@@ -181,14 +194,16 @@ class NetThreads(threading.Thread):
             # ConnectionError/ReadTimeout/ChunkedEncodingError 等统一按超时
             # 处理, 单条坏目标不打死线程(SSLError 是 ConnectionError 子类)
             return "timeout"
+        except socket.gaierror:
+            # 解析失败不是越权拒绝: 保留一行超时记录, 与此前 requests 层口径一致
+            return "timeout"
         except OSError:
             # __guard_target__ 拦下的目标(内网跳转/畸形协议)按 error 处理
             return "error"
 
     def run(self):
-        threadLock = threading.Lock()
         try:
-            self.__get_Http_info__(threadLock)
+            self.__get_Http_info__()
         except Exception:
             cores.thread_failed = True
             cores.logexc("[!] NetThread %s aborted" % self.name)

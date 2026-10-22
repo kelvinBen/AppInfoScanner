@@ -36,7 +36,7 @@ class DownloadTask(object):
                 return {"path": path, "type": types}
         else:
             cores.logp(
-                "[*] Detected that the task is not local, preparing to download file......")
+                cores.i18n.t("[*] Detected that the task is not local, preparing to download file......"))
             cache_path = os.path.join(cores.download_path, file_name)
             thread = DownloadThreads(path, file_name, cache_path, types)
             thread.start()

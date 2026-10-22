@@ -40,6 +40,10 @@ def host_valid(host):
     host = (host or "").rstrip(".")  # 尾点 FQDN 规整后再校验
     if _IP4_PATTERN.match(host):
         return True   # IP 判定必须先行: 纯数字标签也被域名正则命中
+    # 纯数字/0x/八进制单标签是 inet_aton 的 IP 编码形态(2130706433=127.0.0.1),
+    # 不是合法主机名; 放行等于把回环/私网请求打到分析机, sniff_allowed 只认四段点分拦不住
+    if host.isdecimal() or host.lower().startswith("0x"):
+        return False
     if not _HOST_VALID_RE.match(host):
         return False
     # 点分形态要求末标签为纯字母 TLD(拦 a.b.c123 类数字尾缀), 单标签直接放行
@@ -70,11 +74,21 @@ def extract_host(value):
     return rest.rsplit(":", 1)[0]
 
 
+# 授权清单判定: host 或其任意父域在清单内才算授权。
+# 入队侧与嗅探逐跳共用同一函数, 否则 302 之后的目标只过 IP 护栏、绕过清单。
+def scope_match(host, scope_domains):
+    if scope_domains is None:
+        return True
+    host = (host or "").lower()
+    labels = host.split(".")
+    return any(".".join(labels[i:]) in scope_domains for i in range(len(labels)))
+
+
 # 判定是否私网/链路本地IPv4
 def is_private_ip4(ip):
     parts = ip.split(".")
     # 段数不足 4 的碎片("192")不应越界, 也不应误判
-    if len(parts) != 4 or not all(p.isdigit() for p in parts):
+    if len(parts) != 4 or not all(p.isdecimal() for p in parts):
         return False
     parts = [int(x) for x in parts]
     if parts[0] == 10 or parts[0] == 192 and parts[1] == 168:
@@ -100,7 +114,7 @@ def extract_port(value):
         return None
     if ":" in rest:
         port = rest.rsplit(":", 1)[-1]
-        if port.isdigit() and 1 <= int(port) <= 65535:
+        if port.isdecimal() and 1 <= int(port) <= 65535:
             return port
     return None
 
@@ -115,7 +129,7 @@ def sniff_allowed(host):
     if ":" in host:  # IPv6 字面量(含 ::1/fe80/fc00 ULA)，一律不嗅探
         return False
     parts = host.split(".")
-    if len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+    if len(parts) == 4 and all(p.isdecimal() and 0 <= int(p) <= 255 for p in parts):
         first, second = int(parts[0]), int(parts[1])
         if first in (10, 127, 0) or (first == 192 and second == 168):
             return False
@@ -177,6 +191,10 @@ def classify_results(result_dict, ak_names, pii_names):
                     put(data["other"], "other", value, file_path)
                 continue
             host = extract_host(value) if _URL_PATTERN.match(value) or _IP4_PATTERN.match(value) else ""
+            if not host and " " not in value and value.lower().startswith(("localhost:", "127.")):
+                # 裸 host:port 形态(本地 VPN/代理类 APP 的典型写法)也是本地服务情报:
+                # 过去它落进 other 桶, 端口与 adb reverse 建议一起丢了
+                host = value.split(":", 1)[0]
             # 回环(127.x / localhost)是本地服务通讯情报: 独立归类保留端口，不进常规资产桶
             if host and (host == "localhost" or host.startswith("127.")):
                 put(data["loopback"], "loopback", value, file_path)
@@ -184,7 +202,8 @@ def classify_results(result_dict, ak_names, pii_names):
             if _URL_PATTERN.match(value):
                 put(data["urls"], "urls", value, file_path)
                 if host and host_valid(host):
-                    put(data["hosts"], "hosts", host, file_path)
+                    # 域名大小写与尾点只是同一主机的不同写法, 分四条会把证据面稀释
+                    put(data["hosts"], "hosts", host.rstrip(".").lower(), file_path)
                 continue
             if _IP4_PATTERN.match(value):
                 # 值可能带端口(独立IP规则捕获 ip:port)，按 host 部分判定内外网
@@ -236,10 +255,35 @@ def _deep_redact(node):
 # 网络侧观测而非样本机密, title/server/cdn 恰是资产识别主信号。暴露边界: 人工侧要 --sniffer
 # + --scope 才产生这些行, agent 侧还要 --allow-sniffer(默认关)。改任何一格须同步
 # test_field_feedback_batch5 的豁免用例。
+def _copy_items(items):
+    if not isinstance(items, list):
+        return items
+    return [dict(item) if isinstance(item, dict) else item for item in items]
+
+
+def _copy_sensitive_sections(payload):
+    """把要改写值的容器复制一份。就地改写会污染调用方持有的同一对象:
+    json 先脱一次、stdout/txt/xlsx 再脱同值就得到不同指纹, 跨出口对不上。"""
+    out = dict(payload)
+    for section in ("credentials", "pii"):
+        grouped = payload.get(section)
+        if isinstance(grouped, dict):
+            out[section] = {rule: _copy_items(items) for rule, items in grouped.items()}
+    for section in ("other", "ai_verdict", "ai_assets"):
+        if isinstance(payload.get(section), list):
+            out[section] = _copy_items(payload[section])
+    details = payload.get("details")
+    if isinstance(details, dict):
+        out["details"] = {fp: list(values) if isinstance(values, list) else values
+                          for fp, values in details.items()}
+    return out
+
+
 def redact_payload_values(payload):
     cores = cores_mod()
     if getattr(cores, "redact_mode", "none") == "none":
         return payload
+    payload = _copy_sensitive_sections(payload)
     for section in ("credentials", "pii"):
         for rule, items in (payload.get(section) or {}).items():
             for item in items if isinstance(items, list) else []:
@@ -328,10 +372,12 @@ def build_report_payload(meta, data, extra):
         {"value": key, "port": extract_port(key), "files": files,
          "files_total": slt.get(key, len(files))}
         for key, files in data["loopback"].items()]
-    payload["credentials"] = _group_by_rule(data["credentials"])
-    payload["pii"] = _group_by_rule(data["pii"])
+    payload["credentials"] = _group_by_rule(data["credentials"], totals.get("credentials"))
+    payload["pii"] = _group_by_rule(data["pii"], totals.get("pii"))
+    _ot = totals.get("other", {})
     payload["other"] = [
-        {"value": key, "files": files} for key, files in data["other"].items()]
+        {"value": key, "files": files, "files_total": _ot.get(key, len(files))}
+        for key, files in data["other"].items()]
     payload.update(extra)  # components/permissions/shell/sniffer 等
     if getattr(cores_mod(), "redact_mode", "none") == "full":
         payload = _deep_redact(redact_payload_values(payload))
@@ -345,11 +391,14 @@ def write_json_report(path, meta, data, extra):
         path, json.dumps(payload, ensure_ascii=False, indent=2))
 
 
-def _group_by_rule(flat):
+def _group_by_rule(flat, totals=None):
     grouped = {}
     for key, files in flat.items():
         name, value = _split_sensitive(key)
-        grouped.setdefault(name, []).append({"value": value, "files": files})
+        # files_total 与 xlsx 的 Files 列同口径(截断后的 files 长度不等于真实命中文件数)
+        grouped.setdefault(name, []).append(
+            {"value": value, "files": files,
+             "files_total": (totals or {}).get(key, len(files))})
     return grouped
 
 
@@ -447,8 +496,9 @@ def write_txt_report(path, meta, data, extra):
 
     if extra.get("sniffer"):
         # 嗅探行原样输出(不脱敏): 豁免理由见 redact_payload_values 上方注释
+        # 不截行: json/xlsx 是全量, txt 截 50 会让三格式计数对不上
         lines.append("[网络嗅探] (%d)" % len(extra["sniffer"]))
-        for row in extra["sniffer"][:50]:
+        for row in extra["sniffer"]:
             lines.append("  " + " | ".join(str(x) for x in row))
         lines.append("")
 
@@ -480,13 +530,13 @@ def write_xlsx_report(path, meta, data, extra):
         ("个人/企业敏感信息", len(data["pii"])),
     ]
     for row in summary_rows:
-        summary.append(row)
+        summary.append(_xlsx_row(row))
 
     def sheet(name, header, rows):
         ws = workbook.create_sheet(name)
-        ws.append(header)
+        ws.append(_xlsx_row(header))
         for row in rows:
-            ws.append(row)
+            ws.append(_xlsx_row(row))
 
     _tx = data.get("_totals", {})
     _th, _tp, _tu, _tv = (_tx.get("hosts", {}), _tx.get("ip_private", {}),
@@ -497,10 +547,11 @@ def write_xlsx_report(path, meta, data, extra):
           [(k, "private", _tp.get(k, len(v))) for k, v in data["ip_private"].items()] +
           [(k, "public", _tu.get(k, len(v))) for k, v in data["ip_public"].items()] +
           [(k, "ipv6", _tv.get(k, len(v))) for k, v in data["ip_v6"].items()])
+    _tl = _tx.get("loopback", {})
     sheet("Loopback", ("Loopback Service", "Port", "adb reverse", "Files"),
           [(k, extract_port(k) or "-",
             "adb reverse tcp:{0} tcp:{0}".format(extract_port(k)) if extract_port(k) else "-",
-            len(v)) for k, v in data["loopback"].items()])
+            _tl.get(k, len(v))) for k, v in data["loopback"].items()])
     sheet("URLs", ("URL", "Files"),
           [(k, _tx.get("urls", {}).get(k, len(v))) for k, v in data["urls"].items()])
     _sensitive_sheet(workbook, "Credentials", data["credentials"], data.get("_totals", {}).get("credentials"))
@@ -553,13 +604,22 @@ def write_xlsx_report(path, meta, data, extra):
     os.replace(staged, path)
 
 
+def _xlsx_row(row):
+    # openpyxl 对控制字符直接抛 IllegalCharacterError: 一个坏 cell 就让整份 xlsx 落不了地
+    # (base_task 里每份 writer 各自吞异常, 用户只看到"少了一个文件")。样本正文、远端返回的
+    # title/server、模型文本三条通道都会带进来, 所以净化放在写 cell 的唯一收口处
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+    return [ILLEGAL_CHARACTERS_RE.sub(" ", value) if isinstance(value, str) else value
+            for value in row]
+
+
 def _sensitive_sheet(workbook, name, flat, totals=None):
     import libs.core as _cores
     _rm = getattr(_cores, "redact_mode", "none")
     ws = workbook.create_sheet(name)
-    ws.append(("Rule", "Value", "Files"))
+    ws.append(_xlsx_row(("Rule", "Value", "Files")))
     for key, files in flat.items():
         rule, value = _split_sensitive(key)
         if _rm != "none":
             value = _cores.redact(value)
-        ws.append((rule, value, (totals or {}).get(key, len(files))))
+        ws.append(_xlsx_row((rule, value, (totals or {}).get(key, len(files)))))

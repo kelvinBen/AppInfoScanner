@@ -44,8 +44,10 @@ def fetch_latest_release():
             "url": data.get("html_url", GITHUB_RELEASE_PAGE),
             "body": data.get("body", ""),
             "assets": [
+                # md5 留空位: release API 的 asset 对象不带 body/digest,
+                # 哈希统一由 perform_update 从 release body 补挂
                 {"name": a["name"], "url": a["browser_download_url"],
-                 "size": a["size"], "md5": _extract_md5(a.get("body", ""))}
+                 "size": a["size"], "md5": None}
                 for a in data.get("assets", [])
             ],
         }
@@ -56,8 +58,10 @@ def fetch_latest_release():
 # 从 Release body 中提取 MD5(格式: "MD5: xxx" 或 asset 描述)
 def _extract_md5(text):
     import re
-    m = re.search(r'[Mm][Dd]5[:\s]+([a-f0-9]{32})', text or "")
-    return m.group(1) if m else None
+    # 大小写都收: 发布说明里的哈希常是从工具输出直接粘的十六进制大写,
+    # 只认小写会让校验静默不挂载(下游按"未公布哈希"跳过)
+    m = re.search(r'(?i)md5[:\s]+([0-9a-f]{32})', text or "")
+    return m.group(1).lower() if m else None
 
 
 # 更新源出口校验: 仅 https + 发行源域名白名单(环回/私网/链路本地/IP 字面量与
@@ -123,8 +127,8 @@ def safe_urlopen(url, timeout=15, suffixes=_DOWNLOAD_HOST_SUFFIXES, max_hops=4, 
 
 # 版本比较: a < b 返回 True
 def version_lt(a, b):
-    pa = [int(x) for x in a.lstrip("Vv").split("_")[0].split(".") if x.isdigit()]
-    pb = [int(x) for x in b.lstrip("Vv").split("_")[0].split(".") if x.isdigit()]
+    pa = [int(x) for x in a.lstrip("Vv").split("_")[0].split(".") if x.isdecimal()]
+    pb = [int(x) for x in b.lstrip("Vv").split("_")[0].split(".") if x.isdecimal()]
     for i in range(max(len(pa), len(pb))):
         va = pa[i] if i < len(pa) else 0
         vb = pb[i] if i < len(pb) else 0
@@ -208,7 +212,7 @@ def download_file(url, dest_path, timeout=300):
                     f.write(chunk)
                     downloaded += len(chunk)
                     if total > 0:
-                        cores.progress("[*] Download: {:.0f}%".format(downloaded / total * 100))
+                        cores.progress(cores.i18n.t("[*] Download: {:.0f}%", downloaded / total * 100))
         os.replace(staged, dest_path)  # 半途中断不留残文件
         cores.progress_end()
         return True
@@ -218,7 +222,7 @@ def download_file(url, dest_path, timeout=300):
         except (OSError, UnboundLocalError):
             pass
         cores.progress_end()
-        cores.logp("[-] Download failed: {}".format(e))
+        cores.logp(cores.i18n.t("[-] Download failed: {}", e))
         return False
 
 
@@ -244,10 +248,11 @@ def perform_update():
         cores.logp(cores.i18n.t(
             "[-] No release package found. Download manually: {}", release["url"]))
         return False
-    # asset 对象没有 body 字段(fetch 阶段恒取不到); release body 的 MD5
-    # 只有单附件时才能明确对应, 在此补挂
+    # asset 对象没有 body 字段(实测 GitHub latest release API 的 assets 不含该键),
+    # 哈希只能取自 release body; body 只有一个 MD5 且发布包也只有一个 zip 时才能明确对应
     release_md5 = _extract_md5(release.get("body", ""))
-    if release_md5 and len(release["assets"]) == 1:
+    if release_md5 and len([a for a in release["assets"]
+                            if a["name"].endswith(".zip")]) == 1:
         asset["md5"] = release_md5
 
     # 下载到临时目录(asset.name 是远端可控字段, basename 防 ../../ 落出 tmp_dir)
@@ -266,7 +271,7 @@ def perform_update():
             "[*] No MD5 published for this release, integrity check skipped"))
     elif not verify_md5(zip_path, expected_md5):
         shutil.rmtree(tmp_dir, ignore_errors=True)
-        cores.logp("[-] MD5 verification failed. File may be corrupted. Please retry.")
+        cores.logp(cores.i18n.t("[-] MD5 verification failed. File may be corrupted. Please retry."))
         return False
     else:
         cores.logp(cores.i18n.t("[+] MD5 verified"))
@@ -308,7 +313,7 @@ def perform_update():
         cores.logp(cores.i18n.t("[*] Please restart the tool to apply changes"))
         return True
     except (zipfile.BadZipFile, OSError) as e:
-        cores.logp("[-] Extract failed: {}".format(e))
+        cores.logp(cores.i18n.t("[-] Extract failed: {}", e))
         return False
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -345,7 +350,7 @@ def check_tools(script_dir, workspace_dir=None):
     if updates:
         cores.logp(cores.i18n.t("[*] Tool updates available: {}", len(updates)))
         for name, current, expected in updates:
-            cores.logp("  {} : {} -> {}".format(name, current, expected))
+            cores.logp(cores.i18n.t("  {} : {} -> {}", name, current, expected))
     return updates
 
 

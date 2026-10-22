@@ -55,12 +55,12 @@ def ensure_java():
     if shutil.which("java"):
         return True
     if os.name == "nt":
-        cores.logp("[-] Java not found. Install JDK 11+ manually (e.g. https://adoptium.net).")
+        cores.logp(cores.i18n.t("[-] Java not found. Install JDK 11+ manually (e.g. https://adoptium.net)."))
         return False
     manager = detect_pkg_manager()
     if manager is None:
-        cores.logp("[-] Java missing and no supported package manager (brew/apt/dnf/yum/pacman/zypper). "
-                   "Install JDK 11+ manually, e.g. https://adoptium.net")
+        cores.logp(cores.i18n.t("[-] Java missing and no supported package manager (brew/apt/dnf/yum/pacman/zypper). "
+                   "Install JDK 11+ manually, e.g. https://adoptium.net"))
         return False
     cores.logp(cores.i18n.t("[*] Java not found, auto-installing via {}...", manager))
     if _run_install(_JAVA_INSTALL[manager]) and shutil.which("java"):
@@ -82,8 +82,8 @@ def ensure_adb():
         return bundled if bundled and os.path.exists(bundled) else None
     manager = detect_pkg_manager()
     if manager is None:
-        cores.logp("[-] adb not found and no supported package manager. "
-                   "Install android-platform-tools/adb manually.")
+        cores.logp(cores.i18n.t("[-] adb not found and no supported package manager. "
+                   "Install android-platform-tools/adb manually."))
         return None
     cores.logp(cores.i18n.t("[*] adb not found, auto-installing via {}...", manager))
     if _run_install([_ADB_INSTALL[manager]]) and shutil.which("adb"):
@@ -205,7 +205,7 @@ def ensure_frida():
 # 以core为基准, 自带hexl-server匹配则用, 否则从官方release按ABI下载
 import lzma
 import re as _re
-import urllib.request
+import urllib.request  # 供用例断言"匹配自带版本时绝不联网"(patch provision.urllib.request.urlopen)
 
 _FRIDA_RELEASE_URL = ("https://github.com/frida/frida/releases/download/"
                       "{version}/frida-server-{version}-android-{arch}.xz")
@@ -259,11 +259,11 @@ def ensure_frida_server(device_abi, adb_path="adb"):
     import libs.core as cores
     core = frida_core_version()
     if not core:
-        cores.logp("[-] frida core not importable; run provision.ensure_frida() first")
+        cores.logp(cores.i18n.t("[-] frida core not importable; run provision.ensure_frida() first"))
         return None
     arch = _ABI_TO_ARCH.get((device_abi or "").strip())
     if not arch:
-        cores.logp("[-] Unsupported device ABI for frida-server: {}".format(device_abi))
+        cores.logp(cores.i18n.t("[-] Unsupported device ABI for frida-server: {}", device_abi))
         return None
 
     hexl_name = "hexl-server-arm64" if arch == "arm64" else "hexl-server-arm32"

@@ -115,8 +115,9 @@ class BaseTask(object):
             keep_pairs.append((item, digest))
         for item, _ in keep_pairs:
             scan_queue.put(item)
-        self._scanned_md5 = [d for _, d in keep_pairs if d]
-        self._scanned_paths = [p for p, _ in keep_pairs]
+        # 缓存按 (path, md5) 对记账: 只存摘要或只存路径会在读不到 MD5 时错位,
+        # 一旦长度不等, 下一轮回放会整体落空(空 hits 会被判成旧缓存)
+        self._scanned_pairs = keep_pairs
         if skipped:
             cores.logp(cores.i18n.t(
                 "[*] Agent resume: skipped {} cached files, replayed {} hits",
@@ -127,7 +128,7 @@ class BaseTask(object):
                 "those files; delete agent-cache.json for a full rescan"))
 
     def __record_agent_cache__(self):
-        if not self.agent_mode or not getattr(self, "_scanned_md5", None):
+        if not self.agent_mode or not getattr(self, "_scanned_pairs", None):
             return
         import json
         import time
@@ -138,13 +139,16 @@ class BaseTask(object):
                 done = json.load(f).get("files", {})
         except (OSError, ValueError):
             pass
-        scanned = getattr(self, "_scanned_paths", None) or []
-        md5s = getattr(self, "_scanned_md5", None) or []
-        for digest, path in zip(md5s, [p for p in scanned] * 1 if len(scanned) == len(md5s) else [None] * len(md5s)):
+        for path, digest in self._scanned_pairs:
+            if not digest:
+                continue
+            # 缓存是第五个落盘点: hash/full 下必须和四出口同口径遮蔽, 否则 report.json
+            # 遮了、缓存留原文, 且它不随 out/ 裁剪、跨样本累积
             done[digest] = {
                 "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "path": path,
-                "hits": sorted(self.result_dict.get(path, set())) if path else [],
+                "hits": sorted(report.redact_detail_value(v)
+                               for v in self.result_dict.get(path) or set()),
             }
         try:
             os.makedirs(os.path.dirname(cache_path), exist_ok=True)
@@ -161,14 +165,24 @@ class BaseTask(object):
     def __load_scope__(self):
         try:
             with open(self.scope_file, "r", encoding="utf-8") as f:
-                domains = [line.strip().lower() for line in f
-                           if line.strip() and not line.startswith("#")]
+                raw = [line.strip() for line in f]
+            domains = set()
+            for line in raw:
+                # 注释判定要在 strip 之后: 缩进写的 "# comment" 否则会被当成一条授权域名
+                if not line or line.startswith("#"):
+                    continue
+                # 清单条目规整为 host: 带协议/路径/端口的写法(api.x.cn:8080、https://x.cn/p)
+                # 原样入库会永不命中, 授权域名静默失效
+                host = report.extract_host(line).rstrip(".").lower()
+                if host:
+                    domains.add(host)
             if domains:
                 cores.logp(cores.i18n.t("[*] Scope file loaded: {} domains", len(domains)))
-            return set(domains)
-        except OSError as e:
+            return domains
+        except (OSError, ValueError) as e:
             # 授权边界读失败必须拒止(deny-all): 空集合会让所有域名都出名单, 不回退到不限量嗅探
-            cores.logp("[-] Failed to read scope file: {} — sniffing disabled".format(e))
+            # ValueError 覆盖 UnicodeDecodeError——非 UTF-8 清单同样要走拒止, 不能让任务崩在读取处
+            cores.logp(cores.i18n.t("[-] Failed to read scope file: {} — sniffing disabled", e))
             return set()
 
     # 统一调度平台
@@ -182,10 +196,8 @@ class BaseTask(object):
 
         cores.logp(cores.i18n.t("[*] The filtering rules obtained by AI are as follows: {}", set(cores.config.filter_no)))
 
-        # 任务控制中心
+        # 任务控制中心(空产出由 __tast_control__ 内部报错, 不再静默返回)
         task_info = self.__tast_control__()
-        if len(task_info) < 1:
-            return
 
         file_queue = task_info["file_queue"]
         shell_flag = task_info["shell_flag"]
@@ -200,7 +212,7 @@ class BaseTask(object):
         shell_report = task_info.get("shell_report", [])
 
         if shell_flag:
-            cores.logp('[-] \033[3;31m Error: This application has shell, the retrieval results may not be accurate, Please remove the shell and try again!')
+            cores.logp("\033[3;31m" + cores.i18n.t("[-] Error: This application has shell, the retrieval results may not be accurate, Please remove the shell and try again!"))
             for line in shell_report:
                 cores.logp("  " + line)
             raise cores.ShellDetected("shell detected: " + "; ".join(shell_report[:2]))
@@ -231,9 +243,9 @@ class BaseTask(object):
         types = cache_info["type"]
 
         if (not os.path.exists(cacar_path) and cores.download_flag):
-            cores.logp(
-                "[-] File download failed! Please download the file manually and try again.")
-            return task_info
+            # 无产出不回退成"静默返回": 调用方(MCP/Agent)会把 exit 0 读成扫描成功
+            raise cores.TaskError(
+                "file download failed, nothing to scan: {}".format(cacar_path))
 
         # 调用Android 相关处理逻辑
         if types == "Android":
@@ -285,8 +297,14 @@ class BaseTask(object):
         # AI 语义复核(默认关闭): pii/credentials 命中送 LLM 结构化判定
         # + 多模态资产理解(解码产物下的图片/音频)
         from libs.core import ai_verify
-        ai_verdicts = ai_verify.run_verify(self.result_dict)
-        ai_assets = ai_verify.run_asset_review(str(cores.output_path))
+        # AI 复核是增强项, 且这两发跑在 writer 之前: 它抛异常不能赔上三份报告
+        try:
+            ai_verdicts = ai_verify.run_verify(self.result_dict)
+            ai_assets = ai_verify.run_asset_review(str(cores.output_path))
+        except Exception as e:
+            ai_verdicts, ai_assets = [], []
+            cores.logp(cores.i18n.t(
+                "[-] AI verification failed, continuing without it: {}", e))
         if ai_verdicts:
             confirm = sum(1 for v in ai_verdicts if v["verdict"] == "confirm")
             cores.logp(cores.i18n.t(

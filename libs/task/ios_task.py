@@ -24,7 +24,20 @@ class iOSTask(object):
 
     def start(self):
         file_path = self.path
-        if file_path.split(".")[-1].lower() == 'ipa':
+        if os.path.isdir(file_path):
+            # README 承诺 ios -i 目录: 目录输入逐个认 Mach-O 头入队, 而不是抛 IsADirectoryError
+            for root, _, names in os.walk(file_path):
+                for name in names:
+                    probe_path = os.path.join(root, name)
+                    try:
+                        if self.__get_file_header__(probe_path):
+                            self.file_queue.put(probe_path)
+                    except OSError:
+                        continue
+            if self.file_queue.empty():
+                raise cores.TaskError(
+                    "no Mach-O binary found under directory: {}".format(file_path))
+        elif file_path.split(".")[-1].lower() == 'ipa':
             self.__decode_ipa__(cores.output_path)
             self.__parse_plist_permissions__(cores.output_path)
             self.__scanner_file_by_ipa__(cores.output_path)
@@ -96,6 +109,9 @@ class iOSTask(object):
     def __scanner_file_by_ipa__(self, output):
         scanner_file_suffix = ["plist", "js", "xml", "html"]
         scanner_dir = os.path.join(output, "Payload")
+        if not os.path.isdir(scanner_dir):
+            # 非标准打包(有些 IPA 直接把 .app 放在包根)解压成功后不该 FileNotFoundError
+            scanner_dir = output
         self.__get_scanner_file__(scanner_dir, scanner_file_suffix)
 
     def __get_scanner_file__(self, scanner_dir, file_suffix):
@@ -111,7 +127,9 @@ class iOSTask(object):
                     self.__get_file_header__(dir_file_path)
                     self.file_queue.put(dir_file_path)
                     continue
-                if cores.resource_flag:
+                # 资源文件开关极性: resource_flag=True 表示用户要忽略资源(-n),
+                # 默认才扫 plist/js/xml/html(与 android_task 同口径)
+                if not cores.resource_flag:
                     dir_file_suffix = str(dir_file).split(".")
                     if len(dir_file_suffix) > 1:
                         if dir_file_suffix[-1] in file_suffix:

@@ -85,11 +85,7 @@ def run(section="all", config_path=None, ask=None):
     if os.path.exists(rules_path):
         with open(rules_path, "rb") as f:
             rules_parsed = tomllib.load(f)
-        for key, value in rules_parsed.items():
-            if key not in parsed:
-                parsed[key] = value
-            elif isinstance(value, dict) and isinstance(parsed[key], dict):
-                parsed[key] = {**value, **parsed[key]}
+        dc.merge_rules_into(parsed, rules_parsed)
     cfg = dc.merge_over_defaults(parsed)
     changed = []
     for sec_name, sec_desc, items in REGISTRY:
@@ -132,9 +128,19 @@ def run(section="all", config_path=None, ask=None):
     shutil.copy2(path, backup)
     # 只写个人配置键: 规则键(rules.toml 托管)不落 config.toml;
     # 原子写: 写回途中失败不留半份配置
-    _, personal = dc.split_config(cfg)
+    rules, personal = dc.split_config(cfg)
     if own_removed is not None:
         personal[dc.REMOVED_KEY] = own_removed
+    # 旧工作区的规则还写在 config.toml 里: 直接只落 personal 会把用户手加的规则删掉
+    # (只剩一份 .bak), 所以先把规则侧内容搬到 rules.toml。已存在则不覆盖——
+    # 那种情况下的拆分由 Bootstrapper 的 __split_legacy_rules__ 负责
+    rules_path = os.path.join(os.path.dirname(path), "rules.toml")
+    if rules and not os.path.exists(rules_path):
+        cores.write_text_atomic(
+            rules_path,
+            "# 检测规则库(工具托管, 16-3 自动更新目标); 允许手改, 同键优先级低于 config.toml\n"
+            + dc.dump_config(rules))
+        cores.logp(cores.i18n.t("[*] Rules moved to {}: {} keys", rules_path, len(rules)))
     cores.write_text_atomic(path, dc.dump_config(personal))
     cores.logp(cores.i18n.t("[+] Written, backup: {}", backup))
     return changed
@@ -212,7 +218,7 @@ def _wizard_provider(ask):
             cores.logp("  {}. {}".format(i, m))
         pick_m = ask(cores.i18n.t("Choose a model_text number (Enter uses default {}): ",
                                   fields.get("model_text", "")))
-        if pick_m.isdigit() and 1 <= int(pick_m) <= min(10, len(models)):
+        if pick_m.isdecimal() and 1 <= int(pick_m) <= min(10, len(models)):
             fields["model_text"] = models[int(pick_m) - 1]
     else:
         manual = ask(cores.i18n.t("Failed to fetch the model list, type model_text manually (Enter uses default): "))
@@ -263,7 +269,9 @@ def _fetch_models(fields):
         key = ai_verify.expand_env(fields.get("api_key", "")).strip()
         if key:
             headers["Authorization"] = "Bearer " + key
-        resp = requests.get(url, headers=headers, timeout=8)
+        # 禁自动重定向: _guard_probe_url 只校验了初始 URL, 跳转目标不再经过它,
+        # 而这一发带着 api_key(requests 跨源会剥掉 Authorization, 但不依赖它)
+        resp = requests.get(url, headers=headers, timeout=8, allow_redirects=False)
         if resp.status_code != 200:
             return []
         return [m.get("id", "") for m in resp.json().get("data", []) if m.get("id")]

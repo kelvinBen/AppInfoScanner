@@ -20,6 +20,10 @@ class ParsesThreads(threading.Thread):
     # 单条提取字符串的最大长度，超长结果截断保存
     MAX_STRING_LENGTH = 512
 
+    # 跨线程共享锁: comp_list/result_dict 由所有解析线程共用, 每线程各建一把
+    # 锁等于没有互斥(check-then-append 竞态会产出重复组件行)
+    _shared_lock = threading.Lock()
+
     # 整行扫描判定: 产物"一行一条字符串"(strings_NN.txt)或路径带 _line_scan_ 标记。
     # 这类裸文件走引号提取会全丢(P-5 回归); 新增裸行产物只改这里, 不要复制判定。
     @classmethod
@@ -82,19 +86,27 @@ class ParsesThreads(threading.Thread):
         值前缀型(sk-/AKIA/LTAI/ghp_/eyJ等): 先做一次合并前缀扫描，
         前缀不存在则跳过该规则；上下文型(Generic/Map_SDK): 走关键词门控。
         """
-        prefix_map = {}  # {前缀串: [(rule_set, regex_str), ...]}
+        prefix_map = {}  # {前缀串: [(rule_set, compiled_pattern), ...]}
         always = []      # 无明确前缀的规则(上下文型)
         for set_name, rules in cores.config.filter_ak_map.items():
             for rule in (rules if isinstance(rules, list) else [rules]):
+                # 每线程只编译一次: 放在 __ak_and_sk__ 里就是"每文件×每规则"重复编译
+                try:
+                    pattern = re.compile(rule)
+                except re.error as e:
+                    # 规则库/用户 rules.toml 里的坏正则不能打死线程, 点名丢弃
+                    cores.logp(cores.i18n.t(
+                        "[-] Invalid AK rule skipped: {} ({})", set_name, e))
+                    continue
                 # 提取正则开头的字面量前缀(如 sk-/AKIA/LTAI)
                 m = re.match(r"^(?:\(\?i\))?\(?['\"]?([a-zA-Z0-9_-]{3,12})", rule)
                 if m:
                     prefix = m.group(1).lower()
                     # 前缀太短或太常见(如 the/and)不分桶
                     if len(prefix) >= 3 and prefix not in ("the", "and", "var", "let", "con", "func"):
-                        prefix_map.setdefault(prefix, []).append((set_name, rule))
+                        prefix_map.setdefault(prefix, []).append((set_name, pattern))
                         continue
-                always.append((set_name, rule))
+                always.append((set_name, pattern))
         return prefix_map, always
 
     def __regular_parse__(self):
@@ -124,6 +136,14 @@ class ParsesThreads(threading.Thread):
     # macOS strings对文件参数只输出__TEXT节(漏90%), 走stdin触发全文件扫描
     def __get_string_by_iOS__(self, file_path):
         strings_path = cores.strings_path
+        # 大文件门与 txt 侧同口径: 超大二进制的 strings 产物会整包驻留内存,
+        # 每条候选还会再乘上线程数(iPhone 上一个 IPA 可有数百 MB 资源)
+        try:
+            if os.path.getsize(file_path) > self.MAX_SCAN_SIZE:
+                cores.logp(cores.i18n.t("[-] Skip large file (>{}MB): {}", self.MAX_SCAN_SIZE // (1024 * 1024), file_path))
+                return
+        except OSError:
+            return
         try:
             if platform.system() == "Windows":
                 cores.logf("[CMD] strings {}".format(file_path))
@@ -150,7 +170,8 @@ class ParsesThreads(threading.Thread):
                             self.comp_list.append(entry)
                         self.threadLock.release()
             for line in lines:
-                self.__parse_string__(line)
+                # 候选串统一截断: 不截则超长命中绕过 MAX_STRING_LENGTH, 与 txt 侧口径不一致
+                self.__parse_string__(line[:self.MAX_STRING_LENGTH])
 
     # 候选串来源: 源码取引号内片段, 整行扫描产物取整行; 两路都受 MAX_STRING_LENGTH 截断,
     # 口径不一致会放大报告体量。
@@ -275,8 +296,8 @@ class ParsesThreads(threading.Thread):
                     continue
                 self.__parse_string__(result)
 
-    def __ak_and_sk__(self, name, ak_rule, content):
-        akAndSkList = re.compile(ak_rule).findall(content)
+    def __ak_and_sk__(self, name, ak_pattern, content):
+        akAndSkList = ak_pattern.findall(content)
         for akAndSk in akAndSkList:
             # 当规则包含分组时 findall 返回元组，取第一个非空分组作为匹配结果
             if isinstance(akAndSk, tuple):
@@ -295,7 +316,7 @@ class ParsesThreads(threading.Thread):
     # 银行卡/信用卡 Luhn 校验(MOD 10): 偶位翻倍求和, 总和模 10 为 0
     @staticmethod
     def __valid_luhn__(value):
-        digits = [int(d) for d in value if d.isdigit()]
+        digits = [int(d) for d in value if d.isdecimal()]
         total = 0
         for i, d in enumerate(reversed(digits)):
             if i % 2 == 1:
@@ -322,7 +343,7 @@ class ParsesThreads(threading.Thread):
         if v[0] not in valid_dept or v[1] not in valid_type:
             return False
         # 中间 6 位(登记管理机关)必须是数字
-        if not v[2:8].isdigit():
+        if not v[2:8].isdecimal():
             return False
         # 全 hex 字符集的 18 位串是 hash 片段/ARM 立即数(如 ...E71), 非信用代码;
         # 即使恰好通过校验位也拒绝
@@ -356,7 +377,6 @@ class ParsesThreads(threading.Thread):
                     cores.logp(cores.i18n.t("[+] The string searched for matching rule is: {}", resl_str))
                 self.result_list.append(resl_str)
                 self.threadLock.release()
-            continue
 
     # 内容过滤: 公共域名后缀 + 正则
     def __filter__(self, resl_str):
@@ -392,7 +412,7 @@ class ParsesThreads(threading.Thread):
         return False
 
     def run(self):
-        self.threadLock = threading.Lock()
+        self.threadLock = ParsesThreads._shared_lock
         try:
             self.__regular_parse__()
         except Exception:

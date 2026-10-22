@@ -263,6 +263,9 @@ def _run_with_timeout(fn, seconds):
     worker.start()
     worker.join(seconds)
     if worker.is_alive():
+        # 先收外部命令的子孙进程(apktool/baksmali 的 java), 否则主进程退出后它们
+        # 会继续吃 CPU 并把半截解码树留在 out/ 里
+        cores.kill_children()
         raise TimeoutError("task exceeded {}s total timeout".format(seconds))
     if "error" in outcome:
         raise outcome["error"]

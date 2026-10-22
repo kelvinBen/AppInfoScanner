@@ -9,6 +9,7 @@
 # 形状约定：filter_ak_map 在 Python 侧为 {规则集名: [正则, ...]}，TOML 落为
 # [filter_ak_map.<规则集名>] 下的 rules 数组，加载时还原。
 import copy
+import os
 
 # 配置格式版本: 跨版本升级时自动迁移用户 config.toml
 CONFIG_VERSION = "1.0.13"
@@ -1239,12 +1240,14 @@ def _toml_key(key):
 
 
 def _toml_str(value):
-    """优先单引号字面量串(反斜杠原样,适合正则)；含单引号/换行时退回基本串并转义。"""
+    """优先单引号字面量串(反斜杠原样,适合正则)；含单引号/控制字符时退回基本串并转义。"""
     if isinstance(value, bool):
         return "true" if value else "false"
-    if "'" not in value and "\n" not in value:
+    if "'" not in value and "\n" not in value and "\r" not in value and "\t" not in value:
         return "'" + value + "'"
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    # 裸换行是非法 TOML: 写出去会让下一次启动 tomllib 解析失败并回落内置配置
+    escaped = (value.replace("\\", "\\\\").replace('"', '\\"')
+               .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t"))
     return '"' + escaped + '"'
 
 
@@ -1274,6 +1277,9 @@ def _dump_mixed_table(path, value):
 
 
 def _toml_array(values):
+    # 标量写成数组: `filter_no = '::1'` 直接迭代字符串会炸成 [':', ':', '1']
+    if isinstance(values, (str, bytes)):
+        values = [values]
     if not values:
         return "[]"
     items = ",\n    ".join(_toml_str(v) for v in values)
@@ -1320,16 +1326,17 @@ def dump_config(config_map):
                     lines.append("rules = " + _toml_array(rules))
                     lines.append("")
             else:
+                # 扁平表([headers]/[data]): 叶子值按 TOML 类型落, 只认 str 会静默丢 int/bool/数组
                 lines.append("[" + _toml_key(key) + "]")
                 for sub_key, sub_value in value.items():
-                    if isinstance(sub_value, str):
-                        lines.append(_toml_key(sub_key) + " = " + _toml_str(sub_value))
+                    lines.append(_toml_key(sub_key) + " = " + _toml_scalar(sub_value))
                 lines.append("")
         elif isinstance(value, list):
             lines.append(_toml_key(key) + " = " + _toml_array(value))
             lines.append("")
         else:
-            lines.append(_toml_key(key) + " = " + _toml_str(value))
+            # 顶层标量按类型落: _toml_str 只认 str, 手写的 max_threads = 8 会 TypeError
+            lines.append(_toml_key(key) + " = " + _toml_scalar(value))
             lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
@@ -1342,8 +1349,8 @@ MIGRATIONS = {
 
 # 语义化版本比较: a < b 返回 True(容忍 v/V 前缀与 _Releases 类尾缀)
 def version_lt(a, b):
-    pa = [int(x) for x in a.lstrip("Vv").split("_")[0].split(".") if x.isdigit()]
-    pb = [int(x) for x in b.lstrip("Vv").split("_")[0].split(".") if x.isdigit()]
+    pa = [int(x) for x in a.lstrip("Vv").split("_")[0].split(".") if x.isdecimal()]
+    pb = [int(x) for x in b.lstrip("Vv").split("_")[0].split(".") if x.isdecimal()]
     for i in range(max(len(pa), len(pb))):
         va = pa[i] if i < len(pa) else 0
         vb = pb[i] if i < len(pb) else 0
@@ -1409,7 +1416,7 @@ def migrate_config(config, from_version):
     changed = False
     # 按语义化版本排序执行("1.0.10" < "1.0.9" 的字符串序会把迁移跑反)
     for target_ver in sorted(MIGRATIONS.keys(),
-                             key=lambda v: [int(x) for x in v.split(".") if x.isdigit()]):
+                             key=lambda v: [int(x) for x in v.split(".") if x.isdecimal()]):
         if version_lt(from_version, target_ver):
             for fn in MIGRATIONS[target_ver]:
                 config = fn(config)
@@ -1476,10 +1483,38 @@ def normalize_removed(raw):
     for key, items in raw.items():
         if isinstance(items, dict):
             items = items.get("rules", [])
+        if isinstance(items, str):
+            # 标量写法(`filter_no = '::1'`)按单元素处理: 直接丢弃会让删除静默失效,
+            # 而 unresolved_removals 也报不出来(键名是对的)
+            items = [items]
         if not isinstance(items, (list, tuple, set)):
             continue
         removed[key] = [str(item) for item in items]
     return removed
+
+
+# 把 rules.toml 并入工作区 config.toml 的解析结果(个人配置同键优先)。
+# 两处消费端(Bootstrapper 加载、init 向导)共用本函数, 不要各写一份:
+# 浅覆盖会吃掉规则侧的列表新增, 也会让规则侧登记的 __removed__ 删除被个人侧整键顶掉
+def merge_rules_into(parsed, rules_parsed):
+    for key, value in (rules_parsed or {}).items():
+        if key not in parsed:
+            parsed[key] = value
+        elif isinstance(value, dict) and isinstance(parsed[key], dict):
+            merged = dict(value)
+            for sub_key, sub_value in parsed[key].items():
+                base = merged.get(sub_key)
+                if key == REMOVED_KEY and isinstance(sub_value, (list, tuple)) \
+                        and isinstance(base, (list, tuple)):
+                    merged[sub_key] = list(base) + [v for v in sub_value if v not in base]
+                else:
+                    merged[sub_key] = sub_value
+            parsed[key] = merged
+        elif isinstance(value, (list, tuple)) and isinstance(parsed[key], (list, tuple)):
+            # 与 UNION_MERGE_LIST_KEYS 同口径: 并集保序, 个人侧在前
+            personal = list(parsed[key])
+            parsed[key] = personal + [v for v in value if v not in personal]
+    return parsed
 
 
 # 把 tomllib 解析出的 dict 合并到默认值上(深合并, 不丢新增规则;
