@@ -8,6 +8,7 @@
 # 只翻译 UI 提示(标题/错误/进度/摘要)；config 里的 CVE/权限/厂商说明是用户数据，不译。
 import os
 import locale
+import string
 
 _LANG = None
 
@@ -217,18 +218,26 @@ _CATALOG = {
 }
 
 
+# C/POSIX 及其带编码写法(C.UTF-8、POSIX@euro)不是语种: 截前两位得到的 c/po 查不到目录会静默回落英文
+def _locale_lang(value):
+    name = (value or "").split(".")[0].split("@")[0].strip()
+    if not name or name.upper() in ("C", "POSIX"):
+        return ""
+    return name.split("_")[0].lower()[:2]
+
+
 def detect_lang():
-    override = os.environ.get("APPINFO_LANG")
+    override = _locale_lang(os.environ.get("APPINFO_LANG"))
     if override:
-        return override.strip().lower()[:2]
+        return override
     for env in ("LC_ALL", "LC_MESSAGES", "LANG"):
-        value = os.environ.get(env)
-        if value and value not in ("C", "POSIX"):
-            return value.split(".")[0].split("_")[0].lower()[:2]
+        lang = _locale_lang(os.environ.get(env))
+        if lang:
+            return lang
     try:
-        current = locale.getlocale()[0] or locale.getdefaultlocale()[0]
+        current = _locale_lang(locale.getlocale()[0] or locale.getdefaultlocale()[0])
         if current:
-            return current.split("_")[0].lower()[:2]
+            return current
     except Exception:
         pass
     return "zh"
@@ -246,11 +255,18 @@ def set_lang(lang):
     _LANG = lang.strip().lower()[:2]
 
 
+# 模板里的字面花括号(api_key 提示的 ${ENV_VAR})不是占位符: 未知字段原样保留, 带参调用不再 KeyError
+class _KeepBraces(dict):
+    def __missing__(self, key):
+        return "{" + key + "}"
+
+
 def t(template, *args):
     """动态模板翻译：按目录取译文后 format。无目录条目时原样返回。"""
     entry = _CATALOG.get(template)
     text = entry.get(get_lang(), template) if entry else template
-    return text.format(*args) if args else text
+    # 不带参不走 format: 译文里的字面花括号原样显示, 不会被转义成双花括号
+    return string.Formatter().vformat(text, args, _KeepBraces()) if args else text
 
 
 def ts(message):
