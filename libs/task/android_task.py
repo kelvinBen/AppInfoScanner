@@ -590,10 +590,12 @@ class AndroidTask(object):
                 return False
         return False
 
-    # 壳检测过程日志: prefer-dump 场景静默(shell_report 仍完整记录)
-    def __shell_log__(self, msg):
+    # 壳检测过程日志: 模板+参数在此经 i18n 渲染(先渲染再传会让目录键失配), prefer-dump 静默; 返回英文原文供报告
+    def __shell_log__(self, template, *args):
         if not self._quiet_shell_logs:
-            cores.logp(msg)
+            cores.logp(cores.i18n.t(template, *args))
+        text = template.format(*args) if args else template
+        return text[len("[*] "):] if text.startswith("[*] ") else text
 
     # 按application类名定位加固厂商
     def __match_shell_vendor__(self, app_class):
@@ -622,7 +624,9 @@ class AndroidTask(object):
             all_signatures.update(info.get("so", []))
             all_signatures.update(info.get("assets", []))
         if not all_signatures:
-            self.__shell_log__("[*] Shell confirmed by manifest only (无文件特征记录)")
+            # vendor=None 是包名缺失后的跨厂商扫描, 没有 manifest 证据, 无特征可查时不下结论
+            if vendor:
+                self.__shell_log__("[*] Shell confirmed by manifest only ({} 无文件特征记录)", vendor)
             return
         hits = []
         for root, _, files in os.walk(output):
@@ -634,15 +638,13 @@ class AndroidTask(object):
         if hits:
             matched = [name for name, info in candidates.items()
                        if any(sig in (info.get("so", []) + info.get("assets", [])) for sig in hits)]
-            msg = "Shell file signatures confirmed ({}): {}".format(", ".join(matched), ", ".join(hits))
-            self.__shell_log__("[*] " + msg)
-            self.shell_report.append(msg)
+            self.shell_report.append(self.__shell_log__(
+                "[*] Shell file signatures confirmed ({}): {}", ", ".join(matched), ", ".join(hits)))
             # 不再直接调 __android_unpack__: 由 BaseTask 根据 --unpack 决定
             self.shell_confirmed = True
         else:
-            msg = "Shell suspected but no vendor signature found in decoded output"
-            self.__shell_log__("[*] " + msg)
-            self.shell_report.append(msg)
+            self.shell_report.append(self.__shell_log__(
+                "[*] Shell suspected but no vendor signature found in decoded output"))
 
     def __shell_test__(self, output):
         am_path = os.path.join(output, "AndroidManifest.xml")
@@ -664,9 +666,8 @@ class AndroidTask(object):
                 vendor = self.__match_shell_vendor__(aname[0])
                 if vendor:
                     self.shell_flag = True
-                    msg = "Detect shell by manifest: {} (加固厂商: {})".format(aname[0], vendor)
-                    self.__shell_log__("[*] " + msg)
-                    self.shell_report.append(msg)
+                    self.shell_report.append(self.__shell_log__(
+                        "[*] Detect shell by manifest: {} (加固厂商: {})", aname[0], vendor))
                     self.__confirm_shell__(output, vendor)
 
             # 非贪婪捕获：贪婪的 (.*) 在单行(压缩过的) manifest 里会跨标签匹配到最后一个 "/>
@@ -688,7 +689,6 @@ class AndroidTask(object):
                     self.shell_flag = True
                     self.__confirm_shell__(output, None)
                     if not self.shell_confirmed:
-                        msg = "Suspected shell: package {} not found in any dex (业务dex被壳加密的典型特征)".format(
-                            self.packagename)
-                        self.__shell_log__("[*] " + msg)
-                        self.shell_report.append(msg)
+                        self.shell_report.append(self.__shell_log__(
+                            "[*] Suspected shell: package {} not found in any dex (业务dex被壳加密的典型特征)",
+                            self.packagename))
