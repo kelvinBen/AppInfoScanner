@@ -39,6 +39,7 @@
 - AI向导的模型列表探测禁自动重定向(携带api_key的请求不再被跳转带出授权边界)
 - AI复核异常不再赔上三份报告(base_task兜底 + content/priority/flows形状容错)；组件版本比较剥v前缀；域名桶折叠大小写与尾点；裸localhost:port归入回环桶并保留端口与adb reverse建议；json的credentials/pii/other补files_total与xlsx同口径
 - iOS支持目录输入(逐个认Mach-O头)与非Payload根的IPA；同名不同路径的APK解到互不覆盖的独立目录；--unpack产物落out/unpacked/<包名>/并直接进扫描队列
+- 仓库与发版包不再携带两个旧版frida-server备份(hexl-server-arm64/arm32.v1.0.9.bak，实为15.1.28，合计64 MiB)；现役hexl-server与frida pin同为17.18.0
 
 ### V1.0.12
 新增:

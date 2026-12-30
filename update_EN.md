@@ -41,6 +41,7 @@ Optimized:
 - The AI wizard's model-list probe disables redirect following, so a request carrying api_key can no longer be forwarded outside the guarded boundary
 - An AI-review failure no longer costs all three reports (guarded at the call site, with tolerant handling of non-string message content, string priorities and string flows); version comparison strips a leading v before comparing segments; the host bucket folds case and trailing dots; a bare localhost:port now lands in the loopback bucket with its port and adb reverse hint; credentials/pii/other items in json carry files_total so json/txt/xlsx counts agree
 - iOS accepts a directory input (each Mach-O recognised by header) and IPAs that are not Payload-rooted; two same-named APKs in different directories no longer decode into the same tree; unpacked DEX lands under out/unpacked/<package>/ and goes straight into the scan queue
+- The repository and release package no longer ship two stale frida-server backups (hexl-server-arm64/arm32.v1.0.9.bak, actually 15.1.28, 64 MiB in total); the active hexl-server matches the frida pin at 17.18.0
 
 ### V1.0.12
 Added:
