@@ -613,6 +613,51 @@ class AndroidTask(object):
                     return True
         return False
 
+    # 包名与代码路径不一致的提示行: 能推断出真实代码路径时给出 -p 建议(照抄包名会筛出 0 文件)
+    def __package_mismatch_hint__(self, output, package_name):
+        suggest = self.__suggest_code_path__(output, package_name)
+        if suggest:
+            return self.__shell_log__(
+                "[*] Package {} not found in the dex code path (not counted as a shell signal); "
+                "if the result looks incomplete, rescan with -p {}", package_name, suggest)
+        return self.__shell_log__(
+            "[*] Package {} not found in the dex code path (not counted as a shell signal); "
+            "the package name may be rewritten or split", package_name)
+
+    # 沿包路径逐级下探到第一个缺失的包段; 其下与该段同名(忽略大小写, 可多出数字)的子目录优先,
+    # 否则退回已存在的最长前缀; 已存在的前缀不足两段(如只剩 com, 筛不出东西)或首段就缺失时不给建议
+    @staticmethod
+    def __suggest_code_path__(output, package_name):
+        segs = package_name.split(".")
+        norm = lambda s: "".join(ch for ch in s.lower() if ch.isalnum())
+        best, best_hit = "", False
+        for entry in os.listdir(output):
+            base = os.path.join(output, entry)
+            if not (entry.startswith("smali") and os.path.isdir(base)):
+                continue
+            depth = 0
+            while depth < len(segs) and os.path.isdir(os.path.join(base, *segs[:depth + 1])):
+                depth += 1
+            if depth == len(segs):
+                continue
+            walked = ".".join(segs[:depth])
+            parent = os.path.join(base, *segs[:depth])
+            want = norm(segs[depth])
+            hit = ""
+            for name in os.listdir(parent):
+                nn = norm(name)
+                if (want and nn and os.path.isdir(os.path.join(parent, name))
+                        and (nn == want or want.startswith(nn) or nn.startswith(want))
+                        and len(nn) > len(norm(hit))):
+                    hit = name
+            # 未命中同名子目录时, 已存在的前缀至少两段才有筛选意义(只剩 com 等于没筛)
+            if not hit and depth < 2:
+                continue
+            cand, cand_hit = (walked + "." + hit) if hit else walked, bool(hit)
+            if cand_hit > best_hit or (cand_hit == best_hit and len(cand) > len(best)):
+                best, best_hit = cand, cand_hit
+        return best
+
     # 壳文件特征确认; vendor=None 时跨厂商定位(包名缺失门控)
     def __confirm_shell__(self, output, vendor=None):
         if vendor:
@@ -642,7 +687,9 @@ class AndroidTask(object):
                 "[*] Shell file signatures confirmed ({}): {}", ", ".join(matched), ", ".join(hits)))
             # 不再直接调 __android_unpack__: 由 BaseTask 根据 --unpack 决定
             self.shell_confirmed = True
-        else:
+        elif vendor:
+            # 仅 manifest 类名门控(已知是壳、只是没找到厂商特征)才报疑似; vendor=None 的
+            # 跨厂商扫描无命中不算壳嫌疑, 由调用方按"包名与代码路径不一致"给提示
             self.shell_report.append(self.__shell_log__(
                 "[*] Shell suspected but no vendor signature found in decoded output"))
 
@@ -681,14 +728,11 @@ class AndroidTask(object):
                     self.permissions.append(
                         "{} ({})".format(ampermission, desc) if desc else ampermission)
 
-            # 经验规则门控：壳加密业务 dex 后，应用包名在 dex 包结构中缺失。
-            # 类名门控未命中时启用，命中后跨厂商扫签名定位加固厂商;
-            # 厂商签名确认成功则只报厂商结论, 未确认才输出 Suspected 启发式行
-            if not self.shell_flag and self.packagename:
-                if not self.__package_in_dex__(output, self.packagename):
-                    self.shell_flag = True
-                    self.__confirm_shell__(output, None)
-                    if not self.shell_confirmed:
-                        self.shell_report.append(self.__shell_log__(
-                            "[*] Suspected shell: package {} not found in any dex (业务dex被壳加密的典型特征)",
-                            self.packagename))
+            # 包名与代码路径不一致只作提示, 不进壳嫌疑(未加壳样本也会不一致: 包名改写/多包名);
+            # 不一致时仍跨厂商扫一次 so/assets 签名——命中才是硬证据, 未命中由提示给出 -p 建议
+            if not self.shell_flag and self.packagename and not self.__package_in_dex__(output, self.packagename):
+                self.__confirm_shell__(output, None)
+                if self.shell_confirmed:
+                    self.shell_flag = True  # 签名命中是硬证据, 后果与类名门控相同
+                else:
+                    self.shell_report.append(self.__package_mismatch_hint__(output, self.packagename))

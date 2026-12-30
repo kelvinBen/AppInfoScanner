@@ -392,7 +392,7 @@ ios_components: iOS组件识别表(标记串 -> 组件与风险说明)，含SSZi
 filter_strs: 提取内容规则(正则)，默认覆盖常见协议地址、IPv4/IPv6 与本地回环服务
 filter_no: 忽略规则(正则)，默认仅含保留地址段(0.x/广播地址/文档示例网段/::1)
 filter_no_domains: 公共域名后缀表,命中 host 或其任意父域后缀即忽略(如 w3.org 覆盖 www.w3.org;bugly.qq.com 只覆盖自身及子域,不连坐 qq.com)。新增公共域名时写裸域名即可,无需 .* 前缀
-shell_vendors: Android加固统一特征库(厂商 -> {classes: application类名, so: so文件特征, assets: assets文件特征})；三路检测：① manifest application 类名先行判断(门控)，命中厂商后用该厂商文件特征确认；② 经验规则：应用包名在 dex 包结构中缺失即疑似加固(壳加密业务dex)，此时跨厂商扫签名定位；特征确认成功触发自动脱壳
+shell_vendors: Android加固统一特征库(厂商 -> {classes: application类名, so: so文件特征, assets: assets文件特征})；三路检测：① manifest application 类名先行判断(门控)，命中厂商后用该厂商文件特征确认；② 经验规则：应用包名在 dex 包结构中缺失时跨厂商扫 so/assets 签名定位加固厂商，签名命中才算确认(默认仅提示，加 --unpack 才脱壳)；包名与代码路径不一致本身只作提示、不计入壳信号，并给出按代码路径筛选 -p 的建议(未加壳应用也会出现包名改写/多包名)
 web_file_suffix: web扫描的文件后缀(大小写不敏感)，含html/js/ts/vue/source map/css/服务端模板/配置文件(json/yaml/env等)与小程序文件(wxml/wxss)
 sniffer_filter: 网络嗅探忽略的文件后缀(静态资源/二进制:图片/字体/音视频/文档/压缩包/安装包等,共50+类,仅 -n 时生效)
 headers: 用于配置自动下载过程中需要的请求头信息
