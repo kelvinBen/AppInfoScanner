@@ -494,10 +494,12 @@ class AndroidTask(object):
             with open(smali_path, "r", encoding="utf-8", errors="ignore") as f:
                 content = f.read(512 * 1024)  # 只读前 512KB
             candidates = []
-            # 方式1: version_field (如 fastjson 的 Version.VERSION)
+            # 方式1: version_field (如 fastjson 的 VERSION); smali 把静态常量写在 .field 行的内联值里,
+            # const-string 形态一并兼容——绑定字段名取值, 不会把无关常量当成版本
             if rule.get("version_field"):
-                m = re.compile(
-                    r'const-string.*"' + re.escape(rule["version_field"]) + r'".*?"([\d.]+)"').search(content)
+                field = re.escape(rule["version_field"])
+                m = (re.search(r'\.field[^\n]*\s' + field + r':Ljava/lang/String; = "([\d.]+)"', content)
+                     or re.search(r'const-string.*"' + field + r'".*?"([\d.]+)"', content))
                 if m:
                     candidates.append(m.group(1))
             # 方式2: version_pattern (如 bcprov 的版本串)
@@ -505,10 +507,13 @@ class AndroidTask(object):
                 m = re.compile(rule["version_pattern"]).search(content)
                 if m:
                     candidates.append(m.group(1))
-            # 方式3 兜底: 文件前 8KB 的第一个 x.y.z 串
-            m = re.compile(r'"(\d+\.\d+\.\d+)"').search(content[:8192])
-            if m:
-                candidates.append(m.group(1))
+            # 方式3 兜底: 只认同名类文件(文件名以组件短名开头)前 8KB 的第一个 x.y.z 串;
+            # 组件路径下任意文件都取会把无关常量当成版本(实测 ParserConfig 的 0.8.7 被当成
+            # fastjson 版本并直接给出 CVE 结论), 取不到由渲染层标"版本未提取到, 人工核"
+            if self.__same_named__(component, smali_path):
+                m = re.compile(r'"(\d+\.\d+\.\d+)"').search(content[:8192])
+                if m:
+                    candidates.append(m.group(1))
             for ver in candidates:
                 if not self.__version_valid__(ver):
                     continue
@@ -519,6 +524,14 @@ class AndroidTask(object):
             return None
         except Exception:
             return None
+
+    # 文件名(去扩展名, 忽略大小写与非字母数字)是否以组件短名开头: 兜底取版本只认同名类文件
+    @staticmethod
+    def __same_named__(component, file_path):
+        norm = lambda s: "".join(ch for ch in s.lower() if ch.isalnum())
+        short = norm(component.rsplit(".", 1)[-1])
+        stem = norm(os.path.splitext(os.path.basename(file_path))[0])
+        return bool(short) and stem.startswith(short)
 
     # 版本号语义校验: 拒绝 OID 形态(1.2.840.*/2.5.*/1.3.6.1.*/1.3.101*)与
     # 不合理段值(超过4段/major>20/段值>999), 防止把加密库常量当版本做判定
