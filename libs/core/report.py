@@ -494,6 +494,14 @@ def write_txt_report(path, meta, data, extra):
         lines.append("  [%s] %s" % (name, _cores.redact(value) if _rm != "none" else value))
     lines.append("")
 
+    # other 桶(-r 自定义规则命中、未归类的标记串如 Suspected_SecretKey): 概要里有计数,
+    # 这里给出可核对的清单; 裸串与明细同口径脱敏(资产形态保留, 其余整值脱敏)
+    lines.append("[其他命中] (%d)" % len(data["other"]))
+    _to = data.get("_totals", {}).get("other", {})
+    for key, files in data["other"].items():
+        lines.append("  %s    <- %d 个文件" % (redact_detail_value(key), _to.get(key, len(files))))
+    lines.append("")
+
     if extra.get("sniffer"):
         # 嗅探行原样输出(不脱敏): 豁免理由见 redact_payload_values 上方注释
         # 不截行: json/xlsx 是全量, txt 截 50 会让三格式计数对不上
@@ -527,7 +535,7 @@ def write_xlsx_report(path, meta, data, extra):
         ("URL", len(data["urls"])), ("域名", len(data["hosts"])),
         ("内网IP", len(data["ip_private"])), ("公网IP", len(data["ip_public"])),
         ("IPv6", len(data["ip_v6"])), ("敏感凭据", len(data["credentials"])),
-        ("个人/企业敏感信息", len(data["pii"])),
+        ("个人/企业敏感信息", len(data["pii"])), ("其他命中", len(data["other"])),
     ]
     for row in summary_rows:
         summary.append(_xlsx_row(row))
@@ -556,6 +564,10 @@ def write_xlsx_report(path, meta, data, extra):
           [(k, _tx.get("urls", {}).get(k, len(v))) for k, v in data["urls"].items()])
     _sensitive_sheet(workbook, "Credentials", data["credentials"], data.get("_totals", {}).get("credentials"))
     _sensitive_sheet(workbook, "PII", data["pii"], data.get("_totals", {}).get("pii"))
+    # other 桶与 txt 的"其他命中"章节同口径(值 + 真实命中文件数), 裸串按明细口径脱敏
+    _to = _tx.get("other", {})
+    sheet("Other", ("Value", "Files"),
+          [(redact_detail_value(k), _to.get(k, len(v))) for k, v in data["other"].items()])
     # 组件明细: 宿主归属+版本+结论 三列结构(无明细时回退行式条目)
     comp_detail = extra.get("components_detail") or []
     if comp_detail:

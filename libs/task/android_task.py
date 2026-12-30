@@ -494,10 +494,12 @@ class AndroidTask(object):
             with open(smali_path, "r", encoding="utf-8", errors="ignore") as f:
                 content = f.read(512 * 1024)  # 只读前 512KB
             candidates = []
-            # 方式1: version_field (如 fastjson 的 Version.VERSION)
+            # 方式1: version_field (如 fastjson 的 VERSION); smali 把静态常量写在 .field 行的内联值里,
+            # const-string 形态一并兼容——绑定字段名取值, 不会把无关常量当成版本
             if rule.get("version_field"):
-                m = re.compile(
-                    r'const-string.*"' + re.escape(rule["version_field"]) + r'".*?"([\d.]+)"').search(content)
+                field = re.escape(rule["version_field"])
+                m = (re.search(r'\.field[^\n]*\s' + field + r':Ljava/lang/String; = "([\d.]+)"', content)
+                     or re.search(r'const-string.*"' + field + r'".*?"([\d.]+)"', content))
                 if m:
                     candidates.append(m.group(1))
             # 方式2: version_pattern (如 bcprov 的版本串)
@@ -505,10 +507,13 @@ class AndroidTask(object):
                 m = re.compile(rule["version_pattern"]).search(content)
                 if m:
                     candidates.append(m.group(1))
-            # 方式3 兜底: 文件前 8KB 的第一个 x.y.z 串
-            m = re.compile(r'"(\d+\.\d+\.\d+)"').search(content[:8192])
-            if m:
-                candidates.append(m.group(1))
+            # 方式3 兜底: 只认同名类文件(文件名以组件短名开头)前 8KB 的第一个 x.y.z 串;
+            # 组件路径下任意文件都取会把无关常量当成版本(实测 ParserConfig 的 0.8.7 被当成
+            # fastjson 版本并直接给出 CVE 结论), 取不到由渲染层标"版本未提取到, 人工核"
+            if self.__same_named__(component, smali_path):
+                m = re.compile(r'"(\d+\.\d+\.\d+)"').search(content[:8192])
+                if m:
+                    candidates.append(m.group(1))
             for ver in candidates:
                 if not self.__version_valid__(ver):
                     continue
@@ -519,6 +524,14 @@ class AndroidTask(object):
             return None
         except Exception:
             return None
+
+    # 文件名(去扩展名, 忽略大小写与非字母数字)是否以组件短名开头: 兜底取版本只认同名类文件
+    @staticmethod
+    def __same_named__(component, file_path):
+        norm = lambda s: "".join(ch for ch in s.lower() if ch.isalnum())
+        short = norm(component.rsplit(".", 1)[-1])
+        stem = norm(os.path.splitext(os.path.basename(file_path))[0])
+        return bool(short) and stem.startswith(short)
 
     # 版本号语义校验: 拒绝 OID 形态(1.2.840.*/2.5.*/1.3.6.1.*/1.3.101*)与
     # 不合理段值(超过4段/major>20/段值>999), 防止把加密库常量当版本做判定
@@ -590,10 +603,12 @@ class AndroidTask(object):
                 return False
         return False
 
-    # 壳检测过程日志: prefer-dump 场景静默(shell_report 仍完整记录)
-    def __shell_log__(self, msg):
+    # 壳检测过程日志: 模板+参数在此经 i18n 渲染(先渲染再传会让目录键失配), prefer-dump 静默; 返回英文原文供报告
+    def __shell_log__(self, template, *args):
         if not self._quiet_shell_logs:
-            cores.logp(msg)
+            cores.logp(cores.i18n.t(template, *args))
+        text = template.format(*args) if args else template
+        return text[len("[*] "):] if text.startswith("[*] ") else text
 
     # 按application类名定位加固厂商
     def __match_shell_vendor__(self, app_class):
@@ -611,6 +626,51 @@ class AndroidTask(object):
                     return True
         return False
 
+    # 包名与代码路径不一致的提示行: 能推断出真实代码路径时给出 -p 建议(照抄包名会筛出 0 文件)
+    def __package_mismatch_hint__(self, output, package_name):
+        suggest = self.__suggest_code_path__(output, package_name)
+        if suggest:
+            return self.__shell_log__(
+                "[*] Package {} not found in the dex code path (not counted as a shell signal); "
+                "if the result looks incomplete, rescan with -p {}", package_name, suggest)
+        return self.__shell_log__(
+            "[*] Package {} not found in the dex code path (not counted as a shell signal); "
+            "the package name may be rewritten or split", package_name)
+
+    # 沿包路径逐级下探到第一个缺失的包段; 其下与该段同名(忽略大小写, 可多出数字)的子目录优先,
+    # 否则退回已存在的最长前缀; 已存在的前缀不足两段(如只剩 com, 筛不出东西)或首段就缺失时不给建议
+    @staticmethod
+    def __suggest_code_path__(output, package_name):
+        segs = package_name.split(".")
+        norm = lambda s: "".join(ch for ch in s.lower() if ch.isalnum())
+        best, best_hit = "", False
+        for entry in os.listdir(output):
+            base = os.path.join(output, entry)
+            if not (entry.startswith("smali") and os.path.isdir(base)):
+                continue
+            depth = 0
+            while depth < len(segs) and os.path.isdir(os.path.join(base, *segs[:depth + 1])):
+                depth += 1
+            if depth == len(segs):
+                continue
+            walked = ".".join(segs[:depth])
+            parent = os.path.join(base, *segs[:depth])
+            want = norm(segs[depth])
+            hit = ""
+            for name in os.listdir(parent):
+                nn = norm(name)
+                if (want and nn and os.path.isdir(os.path.join(parent, name))
+                        and (nn == want or want.startswith(nn) or nn.startswith(want))
+                        and len(nn) > len(norm(hit))):
+                    hit = name
+            # 未命中同名子目录时, 已存在的前缀至少两段才有筛选意义(只剩 com 等于没筛)
+            if not hit and depth < 2:
+                continue
+            cand, cand_hit = (walked + "." + hit) if hit else walked, bool(hit)
+            if cand_hit > best_hit or (cand_hit == best_hit and len(cand) > len(best)):
+                best, best_hit = cand, cand_hit
+        return best
+
     # 壳文件特征确认; vendor=None 时跨厂商定位(包名缺失门控)
     def __confirm_shell__(self, output, vendor=None):
         if vendor:
@@ -622,7 +682,9 @@ class AndroidTask(object):
             all_signatures.update(info.get("so", []))
             all_signatures.update(info.get("assets", []))
         if not all_signatures:
-            self.__shell_log__("[*] Shell confirmed by manifest only (无文件特征记录)")
+            # vendor=None 是包名缺失后的跨厂商扫描, 没有 manifest 证据, 无特征可查时不下结论
+            if vendor:
+                self.__shell_log__("[*] Shell confirmed by manifest only ({} 无文件特征记录)", vendor)
             return
         hits = []
         for root, _, files in os.walk(output):
@@ -634,15 +696,15 @@ class AndroidTask(object):
         if hits:
             matched = [name for name, info in candidates.items()
                        if any(sig in (info.get("so", []) + info.get("assets", [])) for sig in hits)]
-            msg = "Shell file signatures confirmed ({}): {}".format(", ".join(matched), ", ".join(hits))
-            self.__shell_log__("[*] " + msg)
-            self.shell_report.append(msg)
+            self.shell_report.append(self.__shell_log__(
+                "[*] Shell file signatures confirmed ({}): {}", ", ".join(matched), ", ".join(hits)))
             # 不再直接调 __android_unpack__: 由 BaseTask 根据 --unpack 决定
             self.shell_confirmed = True
-        else:
-            msg = "Shell suspected but no vendor signature found in decoded output"
-            self.__shell_log__("[*] " + msg)
-            self.shell_report.append(msg)
+        elif vendor:
+            # 仅 manifest 类名门控(已知是壳、只是没找到厂商特征)才报疑似; vendor=None 的
+            # 跨厂商扫描无命中不算壳嫌疑, 由调用方按"包名与代码路径不一致"给提示
+            self.shell_report.append(self.__shell_log__(
+                "[*] Shell suspected but no vendor signature found in decoded output"))
 
     def __shell_test__(self, output):
         am_path = os.path.join(output, "AndroidManifest.xml")
@@ -664,9 +726,8 @@ class AndroidTask(object):
                 vendor = self.__match_shell_vendor__(aname[0])
                 if vendor:
                     self.shell_flag = True
-                    msg = "Detect shell by manifest: {} (加固厂商: {})".format(aname[0], vendor)
-                    self.__shell_log__("[*] " + msg)
-                    self.shell_report.append(msg)
+                    self.shell_report.append(self.__shell_log__(
+                        "[*] Detect shell by manifest: {} (加固厂商: {})", aname[0], vendor))
                     self.__confirm_shell__(output, vendor)
 
             # 非贪婪捕获：贪婪的 (.*) 在单行(压缩过的) manifest 里会跨标签匹配到最后一个 "/>
@@ -680,15 +741,11 @@ class AndroidTask(object):
                     self.permissions.append(
                         "{} ({})".format(ampermission, desc) if desc else ampermission)
 
-            # 经验规则门控：壳加密业务 dex 后，应用包名在 dex 包结构中缺失。
-            # 类名门控未命中时启用，命中后跨厂商扫签名定位加固厂商;
-            # 厂商签名确认成功则只报厂商结论, 未确认才输出 Suspected 启发式行
-            if not self.shell_flag and self.packagename:
-                if not self.__package_in_dex__(output, self.packagename):
-                    self.shell_flag = True
-                    self.__confirm_shell__(output, None)
-                    if not self.shell_confirmed:
-                        msg = "Suspected shell: package {} not found in any dex (业务dex被壳加密的典型特征)".format(
-                            self.packagename)
-                        self.__shell_log__("[*] " + msg)
-                        self.shell_report.append(msg)
+            # 包名与代码路径不一致只作提示, 不进壳嫌疑(未加壳样本也会不一致: 包名改写/多包名);
+            # 不一致时仍跨厂商扫一次 so/assets 签名——命中才是硬证据, 未命中由提示给出 -p 建议
+            if not self.shell_flag and self.packagename and not self.__package_in_dex__(output, self.packagename):
+                self.__confirm_shell__(output, None)
+                if self.shell_confirmed:
+                    self.shell_flag = True  # 签名命中是硬证据, 后果与类名门控相同
+                else:
+                    self.shell_report.append(self.__package_mismatch_hint__(output, self.packagename))

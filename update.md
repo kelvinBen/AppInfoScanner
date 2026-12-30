@@ -25,6 +25,10 @@
 - 修复第三轮审计确认缺陷：default_config缺import os使legacy config.py→TOML迁移每次必炸(旧设置被静默替换且永不重试)、控制字符让report.xlsx整份丢失(样本正文/远端title/模型文本三条通道都能触发)、init在规则仍写在config.toml的旧工作区会删掉用户规则、--unpack脱出的dex从未进扫描队列(frida-dexdump不带-o)、Android资产只认smali/js/xml致assets的json/html与res/raw全漏扫
 - 修复配置合并与序列化：rules.toml并入收敛到单一merge_rules_into(列表并集、__removed__按子键并集；此前浅覆盖会丢规则侧新增与删除)、含换行/制表符的值写出非法TOML(下次启动静默回落内置配置)、顶层int/bool标量TypeError、__removed__写成标量被按字符炸开且删除静默失效
 
+- 修复包名与代码路径不一致被当成壳信号：未加壳样本(如FunDex)不再报两条疑似壳并提示“结果可能不完整”；不一致时仍跨厂商扫so/assets签名(命中才算确认)，未命中只提示并给出按代码路径筛选-p的命令
+- 修复组件版本兜底提取张冠李戴：不再从组件路径下任意文件取第一个x.y.z串(实测无关常量0.8.7被当成fastjson版本并直接给出CVE结论)，只认同名类文件；version_field同时认smali的.field内联常量，取不到标“版本未提取到，人工核”
+- 修复审计遗留小项：壳日志先渲染再进日志使翻译失效(中文环境一直显示英文模板)、LC_ALL=C.UTF-8被判成语种c而输出英文、iOS把探测过的每个文件名都记为应用标识、api_key提示模板带参调用会KeyError
+
 优化:
 
 - 显式记账嗅探行整行豁免脱敏(网络侧观测而非样本机密)，注释与用例双重钉住
@@ -40,6 +44,7 @@
 - AI复核异常不再赔上三份报告(base_task兜底 + content/priority/flows形状容错)；组件版本比较剥v前缀；域名桶折叠大小写与尾点；裸localhost:port归入回环桶并保留端口与adb reverse建议；json的credentials/pii/other补files_total与xlsx同口径
 - iOS支持目录输入(逐个认Mach-O头)与非Payload根的IPA；同名不同路径的APK解到互不覆盖的独立目录；--unpack产物落out/unpacked/<包名>/并直接进扫描队列
 - 仓库与发版包不再携带两个旧版frida-server备份(hexl-server-arm64/arm32.v1.0.9.bak，实为15.1.28，合计64 MiB)；现役hexl-server与frida pin同为17.18.0
+- other桶在txt新增“其他命中”章节、xlsx新增Other工作表并补Summary计数(此前只有json有清单，概要里的计数无从核对)，脱敏与明细同口径
 
 ### V1.0.12
 新增:

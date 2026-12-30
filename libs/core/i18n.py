@@ -8,6 +8,7 @@
 # 只翻译 UI 提示(标题/错误/进度/摘要)；config 里的 CVE/权限/厂商说明是用户数据，不译。
 import os
 import locale
+import string
 
 _LANG = None
 
@@ -75,7 +76,8 @@ _CATALOG = {
     "[-] apktool output: {}": {"zh": "[-] apktool 输出: {}", "en": "[-] apktool output: {}"},
     "[-] Decompilation failed, please submit error information at https://github.com/kelvinBen/AppInfoScanner/issues": {"zh": "[-] 反编译失败，请到 https://github.com/kelvinBen/AppInfoScanner/issues 提交错误信息", "en": "[-] Decompilation failed, please submit error information at https://github.com/kelvinBen/AppInfoScanner/issues"},
     "[*] Detect shell by manifest: {} (加固厂商: {})": {"zh": "[*] 壳检测(manifest): {} (加固厂商: {})", "en": "[*] Detect shell by manifest: {} (packer vendor: {})"},
-    "[*] Suspected shell: package {} not found in any dex (业务dex被壳加密的典型特征)": {"zh": "[*] 疑似加固: 包名 {} 未出现在任何 dex 中(业务dex被壳加密的典型特征)", "en": "[*] Suspected packer: package {} not found in any dex (business dex encrypted by shell)"},
+    "[*] Package {} not found in the dex code path (not counted as a shell signal); if the result looks incomplete, rescan with -p {}": {"zh": "[*] 包名 {} 未出现在 dex 代码路径中(不计入壳信号); 结果不完整时可加 -p {} 重扫", "en": "[*] Package {} not found in the dex code path (not counted as a shell signal); if the result looks incomplete, rescan with -p {}"},
+    "[*] Package {} not found in the dex code path (not counted as a shell signal); the package name may be rewritten or split": {"zh": "[*] 包名 {} 未出现在 dex 代码路径中(不计入壳信号); 可能是包名改写或分包", "en": "[*] Package {} not found in the dex code path (not counted as a shell signal); the package name may be rewritten or split"},
     "[*] Shell file signatures confirmed ({}): {}": {"zh": "[*] 壳文件特征已确认 ({}): {}", "en": "[*] Shell file signatures confirmed ({}): {}"},
     "[*] Shell suspected but no vendor signature found in decoded output": {"zh": "[*] 疑似加固，但反编译产物中未找到厂商文件特征", "en": "[*] Shell suspected but no vendor signature found in decoded output"},
     "[*] Shell confirmed by manifest only ({} 无文件特征记录)": {"zh": "[*] 仅凭 manifest 确认壳({} 无文件特征记录)", "en": "[*] Shell confirmed by manifest only (no file signatures recorded for {})"},
@@ -217,18 +219,26 @@ _CATALOG = {
 }
 
 
+# C/POSIX 及其带编码写法(C.UTF-8、POSIX@euro)不是语种: 截前两位得到的 c/po 查不到目录会静默回落英文
+def _locale_lang(value):
+    name = (value or "").split(".")[0].split("@")[0].strip()
+    if not name or name.upper() in ("C", "POSIX"):
+        return ""
+    return name.split("_")[0].lower()[:2]
+
+
 def detect_lang():
-    override = os.environ.get("APPINFO_LANG")
+    override = _locale_lang(os.environ.get("APPINFO_LANG"))
     if override:
-        return override.strip().lower()[:2]
+        return override
     for env in ("LC_ALL", "LC_MESSAGES", "LANG"):
-        value = os.environ.get(env)
-        if value and value not in ("C", "POSIX"):
-            return value.split(".")[0].split("_")[0].lower()[:2]
+        lang = _locale_lang(os.environ.get(env))
+        if lang:
+            return lang
     try:
-        current = locale.getlocale()[0] or locale.getdefaultlocale()[0]
+        current = _locale_lang(locale.getlocale()[0] or locale.getdefaultlocale()[0])
         if current:
-            return current.split("_")[0].lower()[:2]
+            return current
     except Exception:
         pass
     return "zh"
@@ -246,11 +256,18 @@ def set_lang(lang):
     _LANG = lang.strip().lower()[:2]
 
 
+# 模板里的字面花括号(api_key 提示的 ${ENV_VAR})不是占位符: 未知字段原样保留, 带参调用不再 KeyError
+class _KeepBraces(dict):
+    def __missing__(self, key):
+        return "{" + key + "}"
+
+
 def t(template, *args):
     """动态模板翻译：按目录取译文后 format。无目录条目时原样返回。"""
     entry = _CATALOG.get(template)
     text = entry.get(get_lang(), template) if entry else template
-    return text.format(*args) if args else text
+    # 不带参不走 format: 译文里的字面花括号原样显示, 不会被转义成双花括号
+    return string.Formatter().vformat(text, args, _KeepBraces()) if args else text
 
 
 def ts(message):

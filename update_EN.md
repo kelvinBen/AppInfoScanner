@@ -27,6 +27,10 @@ Fixed:
 - Fixed the defects confirmed by the third audit round: default_config used os without importing it, so the legacy config.py → TOML migration failed on every run and silently replaced the user's settings; control characters could destroy report.xlsx entirely (reachable from sample text, a remote title, and model output); init deleted user rules that still lived in config.toml on legacy workspaces; DEX dumped by --unpack was never queued for scanning (frida-dexdump ran without -o); and Android only walked smali/assets with a smali/js/xml suffix filter, so json and html payloads in assets plus res/raw went unscanned
 - Fixed configuration merge and serialization: rules.toml is now folded in through a single merge_rules_into (list union, per-subkey union of __removed__ — the previous shallow override dropped rule-side additions and deletions), values containing newlines or tabs no longer emit undumpable TOML (which silently fell back to built-in config on the next start), top-level int/bool scalars no longer raise TypeError, and a scalar __removed__ entry is treated as one element instead of being exploded character by character and quietly ignoring the deletion
 
+- Fixed package/code-path mismatch being treated as a shell signal: unpacked apps (e.g. FunDex) no longer get two suspected-shell lines plus the results-may-be-incomplete warning; a mismatch still triggers a cross-vendor so/assets signature scan (a hit is the only confirmation), and without a hit it only prints a hint carrying the -p command for the real code path
+- Fixed wrong component versions from the fallback extractor: it no longer takes the first x.y.z string from any file under the component path (an unrelated 0.8.7 constant was reported as the fastjson version with a CVE verdict) and only trusts same-named class files; version_field now also reads smali .field inline constants, otherwise the row is marked as version not extracted, manual check
+- Fixed the remaining audit leftovers: shell log lines were rendered before reaching the logger so their translations never applied (Chinese users saw English templates), LC_ALL=C.UTF-8 was detected as language c and switched the output to English, iOS recorded every probed file name as an app identifier, and the api_key prompt template raised KeyError when called with arguments
+
 Optimized:
 
 - Booked the sniffer-row redaction exemption explicitly (network-side observations, not secrets extracted from the sample), pinned by both comment and test
@@ -42,6 +46,7 @@ Optimized:
 - An AI-review failure no longer costs all three reports (guarded at the call site, with tolerant handling of non-string message content, string priorities and string flows); version comparison strips a leading v before comparing segments; the host bucket folds case and trailing dots; a bare localhost:port now lands in the loopback bucket with its port and adb reverse hint; credentials/pii/other items in json carry files_total so json/txt/xlsx counts agree
 - iOS accepts a directory input (each Mach-O recognised by header) and IPAs that are not Payload-rooted; two same-named APKs in different directories no longer decode into the same tree; unpacked DEX lands under out/unpacked/<package>/ and goes straight into the scan queue
 - The repository and release package no longer ship two stale frida-server backups (hexl-server-arm64/arm32.v1.0.9.bak, actually 15.1.28, 64 MiB in total); the active hexl-server matches the frida pin at 17.18.0
+- The other bucket now has an Other hits section in the txt report and an Other sheet plus a Summary count in xlsx (previously only json listed it, so the summary count could not be checked); values are redacted with the same policy as the details section
 
 ### V1.0.12
 Added:

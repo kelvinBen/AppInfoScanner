@@ -71,12 +71,14 @@ class iOSTask(object):
     def __get_file_header__(self, file_path):
         hex_hand = 0x0
         macho_name = os.path.split(file_path)[-1]
-        self.file_identifier.append(macho_name)
         with open(file_path, "rb") as macho_file:
             macho_file.seek(hex_hand, 0)
             magic = binascii.hexlify(macho_file.read(4)).decode().upper()
             macho_magics = ["CFFAEDFE", "CEFAEDFE", "BEBAFECA", "CAFEBABE"]
             if magic in macho_magics:
+                # 只记真实 Mach-O 且去重: 探测过的每个文件名都入表会污染 net_task 的 app_history 归集
+                if macho_name not in self.file_identifier:
+                    self.file_identifier.append(macho_name)
                 self.__shell_test__(macho_file, hex_hand)
                 macho_file.close()
                 return True
