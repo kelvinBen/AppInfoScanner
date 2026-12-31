@@ -50,9 +50,15 @@
 - [x] 授权嗅探: 支持域名清单文件限定嗅探范围(--scope)
 - [x] 自动更新: 支持从 GitHub Release 检测/下载/MD5校验自动更新(update 子命令)
 - [x] 配置版本管理: config.toml 带版本号，跨版本升级自动迁移并保留用户自定义规则
+- [x] 规则库独立与显式删除: rules.toml(工具托管) + config.toml(个人配置) 并集合并，`[__removed__]` 影子表删除默认项
+- [x] 本地回环服务识别: 127.0.0.1:port/localhost:port 独立归类，保留端口并给出 adb reverse 抓包命令建议
+- [x] AI Agent 集成: MCP Server(mcp 子命令，暴露 scan_app/scan_web 两个工具)、--agent 模式(安全默认/MD5 断点续扫/语义化退出码)、--format json-only 结构化输出契约
+- [x] 输出脱敏: --redact none|hash|full 三档，report.json/标准输出/txt/xlsx/续扫缓存同口径(嗅探行豁免)
+- [x] AI 语义复核与多模态资产理解: pii/credentials 命中送 LLM 结构化判定(confirm/reject/unknown)，解码产物下的图片/音频交视觉模型与音频转写；多 provider 本地优先、api_key 支持 ${ENV_VAR} 引用、故障自动降级([ai_verify]，默认关闭)
+- [x] 任务总超时: --timeout 秒级上限，超时回收外部命令子进程并以退出码 3 结束
+- [x] 引导式配置: init 子命令分步向导(下载参数/AI 复核与 provider)，回车保留现值、写回前自动备份
 - [ ] 指纹识别模块(Web框架/CDN/WAF/CMS)
 - [ ] ELF/.so 与 Flutter(libapp.so) 解析、支持鸿蒙/澎湃OS 等安装包的解析
-- [ ] AI Agent 集成(MCP Server/--agent 模式/结构化输出契约)
 
 ## 部分截图
 
@@ -89,6 +95,10 @@ AppInfoScanner
             |-- i18n.py 多语言提示
             |-- provision.py 工具链自动安装与 frida 版本一致性
             |-- fix_magic.py dex/zip/AndroidManifest 魔数检测与修复
+            |-- ai_verify.py AI 语义复核与多模态资产理解(默认关闭)
+            |-- mcp_server.py MCP Server(stdio)，暴露 scan_app/scan_web 工具
+            |-- updater.py 自动更新(Release 检测/下载/MD5 校验)
+            |-- wizard.py init 引导式配置向导
         |-- task
             |-- base_task.py 统一任务调度中心
             |-- android_task.py Android 相关任务
@@ -188,6 +198,10 @@ web: 用于扫描WEB站点或者H5相关的文件内容
 --sniffer / --no-sniffer: 开启网络嗅探功能，默认为关闭状态。红队场景下建议配合 --scope 使用。
 --scope: 指定授权域名清单文件路径(每行一个域名或后缀)，仅对名单内域名发起嗅探；重定向逐跳复校清单与解析后地址，十进制/十六进制 IP 编码(2130706433 即 127.0.0.1)一并拒绝。
 --allow-sniffer: agent 模式(--agent)专用开关。agent 模式默认一律不发起嗅探；此开关须与 --scope 同时给出才放行，缺 --scope 直接报错退出，非 agent 模式下使用也会被拒绝(改用 --sniffer)。
+--agent: AI Agent 模式。安全默认：嗅探一律关闭(须 --allow-sniffer + --scope 双闸才放行)、拒绝 --unpack、提示固定英文、默认输出目录改为当前目录下的 agent-out；按文件 MD5 断点续扫(同一输出目录重试只扫未处理文件并回放命中)；退出码带语义(见"退出码")。
+--redact none|hash|full: 输出脱敏档位。none 原样输出；hash 保留前 8 位并附 sha256 指纹(如 abcd1234...#1a2b3c4d)；full 完全遮蔽。URL/IP 等资产形态原样保留，凭据、PII、其他命中的裸串按档位脱敏；report.json、标准输出、txt、xlsx 与续扫缓存同一口径(嗅探行属网络侧观测，豁免)。hash 档下完整值仅保留在落盘的 report.json，full 档连 report.json 一并遮蔽。agent 模式默认 hash，其余默认 none。
+--format all|json-only: all 输出 json/txt/xlsx 三份报告(默认)；json-only 仅把报告 JSON 打印到标准输出(过程信息全部转到 stderr)，供 Agent 管道解析，report.json 仍照常落盘。
+--timeout: 任务总超时(秒)。超时即回收 apktool/baksmali 等外部命令子进程并以退出码 3 结束。agent 模式默认 300 秒，其余默认不限时。
 --unpack: 显式开启脱壳(检测到加固后推送frida-server到设备)。默认仅提示不动设备，防止破坏渗透现场。此参数只能在android类型下使用。
 --prefer-dump: 指定已有脱壳产物目录直接扫描，不碰设备。此参数只能在android类型下使用。
 -n 或者 --no-resource: 忽略所有的资源文件，包含网络嗅探功能中的资源文件(需要先在工作区config.toml中配置sniffer_filter相关规则)，默认为不忽略资源。
@@ -204,6 +218,51 @@ python app.py update --check    仅检测新版本，显示当前/最新版本�
 python app.py update            执行更新(从GitHub Release下载/MD5校验/自动替换)
 python app.py update --tools    检查工具链版本(apktool/baksmali)
 ```
+
+### init 子命令
+
+非规则层配置的分步向导(检测规则仍直接编辑 config.toml / rules.toml)：
+
+```
+python app.py init                      配置全部分节
+python app.py init --section ai         仅 AI 语义复核(enabled/超时/批大小/粒度/单文件token上限)与 provider 向导
+python app.py init --section download   仅自动下载参数(method/headers/data)
+python app.py init --section space      空间映射(本版本暂无可配置项，跳过)
+```
+
+交互约定：回车保留现值，输入 q 或 Ctrl-C 取消；写回前展示变更摘要，并把 config.toml 备份为同目录的 config.toml.bak.时间戳。只写个人配置键，规则库(rules.toml 托管)不会被抄进 config.toml。首次使用需先跑一次扫描任务以部署工作区。
+
+### mcp 子命令(MCP Server)
+
+以 stdio 方式启动 MCP Server(协议版本 2024-11-05)，把扫描能力暴露为 Agent 工具；内部复用 --agent 的安全默认(子进程以 --agent --format json-only --timeout 540 执行)：
+
+| 工具 | 参数 | 说明 |
+| --- | --- | --- |
+| scan_app | target(必填)、task_type(android/ios，默认 android)、rules、scope、allow_sniffer | 扫描 APK/DEX/IPA 文件或目录，返回结构化报告 JSON |
+| scan_web | target(必填)、rules、scope、allow_sniffer | 扫描 Web/H5 站点目录、文件或 URL，返回结构化报告 JSON |
+
+嗅探默认关闭，须同时传 allow_sniffer=true 与 scope(授权域名清单文件路径)才放行，缺 scope 直接报错。Claude Desktop / Cursor 等客户端的配置示例(把 <仓库路径> 换成本机 AppInfoScanner 的绝对路径)：
+
+```json
+{
+  "mcpServers": {
+    "appinfoscanner": {
+      "command": "python",
+      "args": ["<仓库路径>/app.py", "mcp"]
+    }
+  }
+}
+```
+
+### 退出码
+
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 成功 |
+| 1 | 任务失败(输入文件无法处理、下载失败无产出、目录下无 Mach-O、参数组合非法等) |
+| 2 | 检测到壳(需先脱壳再扫描，--unpack 可显式脱壳) |
+| 3 | 超过 --timeout 总超时 |
+| 4 | 环境依赖缺失(Java 未安装或自动安装失败) |
 
 ### 具体使用方法
 
@@ -365,6 +424,28 @@ python app.py android -i <Your apk> -p <Java package name>
 python app.py android -i C:\Users\Administrator\Desktop\Demo.apk -p "com.baidu"
 ```
 
+- AI Agent 模式(供 Agent/脚本以管道调用)
+
+```
+python app.py android -i <Your apk> --agent --format json-only
+
+例：
+
+python app.py android -i C:\Users\Administrator\Desktop\Demo.apk --agent --format json-only --timeout 600
+```
+
+标准输出只有一行报告 JSON(meta/urls/hosts/ip_private/ip_public/ipv6/loopback/credentials/pii/other/components/permissions/shell/ai_verdict/ai_assets/details)，过程信息全部在 stderr，可按退出码判断结果(见"退出码")。同一输出目录重试时按文件 MD5 跳过已处理文件并回放命中(断点续扫)；回放的命中取自缓存，默认 hash 档下缓存已是脱敏形态，其指纹与首扫报告一致(这些命中在 report.json 中同样是脱敏值)。需要全量重扫时删除输出根下的 agent-cache.json。
+
+- 输出脱敏(报告含明文凭据，外发前建议开启)
+
+```
+python app.py android -i <Your apk> --redact hash
+
+例：
+
+python app.py android -i C:\Users\Administrator\Desktop\Demo.apk --redact full
+```
+
 ## 高级版使用说明
 内置规则有限，并非所有输入都能得到理想结果；可根据需要在 config.toml 中调整规则，合理的规则配置可以显著提升检索质量。
 
@@ -382,6 +463,25 @@ filter_ak_map = ["Amazon_AWS_AccessKeyID"]    # 字典键填要删的子键名
 
   删除优先级最高(同一项同时出现在规则数组与 __removed__ 时按删除处理)；键名或元素原文写错时启动会提示未命中，不会静默失效。
 - 规则写法说明：TOML 单引号字符串(字面量串)中反斜杠原样生效，适合正则规则，如 '.*accessKeyId.*".*?"'；仅当规则中包含单引号时才需要改用双引号字符串并对反斜杠双写。
+- AI 语义复核默认关闭：在工作区 config.toml 的 [ai_verify] 节打开并配至少一个 provider(也可用 `python app.py init --section ai` 向导生成)：
+
+```toml
+[ai_verify]
+enabled = true
+timeout = 60              # 单次请求超时(秒)
+batch_size = 5            # 每批送检文件数
+granularity = "method"    # method=仅送命中所在方法体；file=送整文件
+max_file_tokens = 6000    # 单文件送检 token 上限
+
+[ai_verify.provider.local-ollama]
+kind = "openai_compatible"       # openai_compatible(OpenAI/DeepSeek/GLM/Kimi/Qwen/Ollama/vLLM) 或 anthropic
+base_url = "http://127.0.0.1:11434/v1"
+api_key = "${MY_API_KEY}"        # 支持 ${ENV_VAR} 引用，避免明文密钥落盘
+model_text = "qwen2.5-coder:7b"  # 分能力槽：model_text / model_vision / model_audio
+priority = 0                     # 越小越优先；base_url 指向本机(127.0.0.1/localhost)时默认最高优先
+```
+
+  开启后 pii/credentials 两桶的命中送 LLM 给出 confirm/reject/unknown 判定，解码产物下的图片送视觉模型、音频送转写，结论回写报告的 ai_verdict 与 ai_assets。文本复核按 priority 依次尝试各 provider，任一出错自动降级到下一个；视觉/音频取第一个配置了对应模型槽的 provider。全部失败也不影响三份报告。送检内容会离开本机，优先使用本地模型。
 
 ### 配置项说明
 ```
@@ -398,6 +498,8 @@ sniffer_filter: 网络嗅探忽略的文件后缀(静态资源/二进制:图片/
 headers: 用于配置自动下载过程中需要的请求头信息
 data: 用于配置自动下载过程中需要的请求报文体
 method: 用于配置自动下载过程中需要的请求方法
+ai_verify: AI 语义复核(默认关闭)：enabled/timeout/batch_size/verify_buckets(送检桶，默认 pii+credentials)/granularity(method|file)/max_file_tokens/asset_max_count(多模态送检文件数上限)/asset_max_mb(单个文件大小上限 MB)，以及 [ai_verify.provider.<名字>] 多实例表(kind/base_url/api_key/model_text|vision|audio/priority)
+dex_strings_direct: dex 输入解析模式(只作用于以单个 .dex 为输入的场景，APK 走 apktool 不受影响)：true=二进制字符串直提(默认，秒级，产物按整行提取)；false=全量 baksmali 反编译(大 dex 分钟级，组件指纹按 smali 路径匹配、可出宿主与版本)。属个人配置项，不随规则库升级改动
 ```
 
 ## 常见问题

@@ -55,9 +55,15 @@ Do NOT use this project's techniques or code for malicious software creation, so
 - [x] Authorized sniffing: domain list file to limit sniffing scope (--scope)
 - [x] Auto-update: GitHub Release check/download/MD5 verify (update subcommand)
 - [x] Config version management: config.toml versioned with cross-version auto-migration preserving user rules
+- [x] Standalone rule library with explicit removal: rules.toml (tool-managed) + config.toml (personal) union-merged; the `[__removed__]` shadow table drops default items
+- [x] Loopback service identification: 127.0.0.1:port / localhost:port classified separately, port kept with an adb reverse capture hint
+- [x] AI Agent integration: MCP Server (mcp subcommand exposing scan_app/scan_web), --agent mode (safe defaults / MD5 resume / semantic exit codes), --format json-only structured output contract
+- [x] Output redaction: --redact none|hash|full, same policy across report.json/stdout/txt/xlsx/resume cache (sniffer rows exempt)
+- [x] AI semantic review and multimodal asset understanding: pii/credentials hits sent to an LLM for confirm/reject/unknown verdicts, images/audio under decoded output sent to a vision model / transcription; multiple providers with local-first, ${ENV_VAR} api_key references, automatic fallback ([ai_verify], off by default)
+- [x] Task timeout: --timeout in seconds; on expiry external child processes are reclaimed and the run exits with code 3
+- [x] Guided configuration: init subcommand step-by-step wizard (download settings / AI review and provider), Enter keeps the current value, config backed up before writing
 - [ ] Fingerprint module (Web framework/CDN/WAF/CMS)
 - [ ] ELF/.so and Flutter (libapp.so) parsing, HarmonyOS/HyperOS package support
-- [ ] AI Agent integration (MCP Server/--agent mode/structured output contract)
 
 ## Screenshots
 
@@ -95,6 +101,10 @@ AppInfoScanner
             |-- i18n.py Multi-language messages
             |-- provision.py Toolchain auto-install and frida version consistency
             |-- fix_magic.py dex/zip/AndroidManifest magic detection and repair
+            |-- ai_verify.py AI semantic review and multimodal asset understanding (off by default)
+            |-- mcp_server.py MCP Server (stdio) exposing scan_app/scan_web
+            |-- updater.py Auto-update (Release check/download/MD5 verify)
+            |-- wizard.py Guided configuration wizard for init
         |-- task
             |-- base_task.py Unified task dispatch center
             |-- android_task.py Android tasks
@@ -192,6 +202,10 @@ Corresponds to [OPTIONS] in the basic command format. Multiple parameters can be
 --sniffer / --no-sniffer: Enable network sniffing. Default: disabled. Use with --scope in red team scenarios.
 --scope: Authorized domain list file path (one domain or suffix per line). Only listed domains are sniffed; redirects are re-checked hop by hop against the list and the resolved address, and decimal/hex IP encodings (2130706433 == 127.0.0.1) are refused.
 --allow-sniffer: Agent-mode-only switch (--agent). Agent mode never sniffs by default; sniffing is released only when this flag is paired with --scope, and omitting --scope aborts with an error. Using it outside agent mode is rejected as well (use --sniffer).
+--agent: AI Agent mode. Safe defaults: sniffing always off (released only by --allow-sniffer + --scope), --unpack rejected, English messages, default output directory agent-out under the current directory. Resumes by file MD5 (retrying with the same output directory scans only unprocessed files and replays cached hits). Exit codes are semantic (see "Exit Codes").
+--redact none|hash|full: Output redaction level. none keeps values as-is; hash keeps the first 8 characters plus a sha256 fingerprint (e.g. abcd1234...#1a2b3c4d); full masks completely. Asset forms such as URLs/IPs are kept as-is; bare strings of credentials, PII and other hits are redacted by level. report.json, stdout, txt, xlsx and the resume cache share one policy (sniffer rows are network-side observations and are exempt). Under hash the full values remain only in the report.json written to disk; under full report.json is masked as well. Defaults to hash in agent mode, none otherwise.
+--format all|json-only: all writes the json/txt/xlsx reports (default); json-only prints the report JSON to stdout only (all progress goes to stderr) for Agent piping, and report.json is still written to disk.
+--timeout: Total task timeout in seconds. On expiry, external child processes such as apktool/baksmali are reclaimed and the run exits with code 3. Defaults to 300 seconds in agent mode, unlimited otherwise.
 --unpack: Explicitly unpack a hardened APK (pushes frida-server to device). Default: report only, no device interaction. Android only.
 --prefer-dump: Directory of already-dumped DEX files to scan directly, no device interaction. Android only.
 -n or --no-resource: Ignore all resource files including network sniffing resources (configure sniffer_filter in workspace config.toml first). Default: do not ignore.
@@ -208,6 +222,51 @@ python app.py update --check    Check for updates only, show current/latest vers
 python app.py update            Perform update (GitHub Release download/MD5 verify/auto-replace)
 python app.py update --tools    Check tool versions (apktool/baksmali)
 ```
+
+### init Subcommand
+
+Step-by-step wizard for non-rule settings (detection rules are still edited directly in config.toml / rules.toml):
+
+```
+python app.py init                      Configure all sections
+python app.py init --section ai         AI semantic review only (enabled/timeout/batch size/granularity/per-file token cap) plus the provider wizard
+python app.py init --section download   Auto-download settings only (method/headers/data)
+python app.py init --section space      Space mapping (no configurable items in this version, skipped)
+```
+
+Interaction: Enter keeps the current value, q or Ctrl-C cancels. Before writing, a change summary is shown and config.toml is backed up as config.toml.bak.<timestamp> in the same directory. Only personal keys are written; rule-library content (managed by rules.toml) is never copied into config.toml. Run a scan task once first so the workspace is deployed.
+
+### mcp Subcommand (MCP Server)
+
+Starts an MCP stdio server (protocol version 2024-11-05) that exposes the scanner as Agent tools. It reuses the --agent safe defaults internally (runs a child process with --agent --format json-only --timeout 540):
+
+| Tool | Arguments | Description |
+| --- | --- | --- |
+| scan_app | target (required), task_type (android/ios, default android), rules, scope, allow_sniffer | Scan an APK/DEX/IPA file or directory and return the structured report JSON |
+| scan_web | target (required), rules, scope, allow_sniffer | Scan a Web/H5 site directory, file or URL and return the structured report JSON |
+
+Sniffing is off by default: pass allow_sniffer=true together with scope (path to an authorized-domain list file) to release it; scope missing is an error. Client configuration example for Claude Desktop / Cursor (replace <repo path> with the absolute path of your AppInfoScanner checkout):
+
+```json
+{
+  "mcpServers": {
+    "appinfoscanner": {
+      "command": "python",
+      "args": ["<repo path>/app.py", "mcp"]
+    }
+  }
+}
+```
+
+### Exit Codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success |
+| 1 | Task failed (unsupported input file, download failed with nothing to scan, no Mach-O under the directory, invalid option combination, etc.) |
+| 2 | Shell/packer detected (unpack first, or pass --unpack to unpack explicitly) |
+| 3 | --timeout total timeout exceeded |
+| 4 | Environment dependency missing (Java not installed or auto-install failed) |
 
 ### Specific Usage Examples
 
@@ -366,6 +425,28 @@ Filter content under com.baidu package
 python app.py android -i C:\Users\Administrator\Desktop\Demo.apk -p "com.baidu"
 ```
 
+- AI Agent mode (for Agents/scripts consuming a pipe)
+
+```
+python app.py android -i <Your apk> --agent --format json-only
+
+Example:
+
+python app.py android -i C:\Users\Administrator\Desktop\Demo.apk --agent --format json-only --timeout 600
+```
+
+stdout carries a single line of report JSON (meta/urls/hosts/ip_private/ip_public/ipv6/loopback/credentials/pii/other/components/permissions/shell/ai_verdict/ai_assets/details); all progress goes to stderr, and the result is judged by exit code (see "Exit Codes"). Retrying with the same output directory skips already-processed files by MD5 and replays their hits (resume); replayed hits come from the cache, which under the default hash level already holds redacted values, so their fingerprints match the first-run report (and those hits stay redacted in report.json as well). Delete agent-cache.json under the output root for a full rescan.
+
+- Output redaction (reports contain plaintext credentials; recommended before sharing)
+
+```
+python app.py android -i <Your apk> --redact hash
+
+Example:
+
+python app.py android -i C:\Users\Administrator\Desktop\Demo.apk --redact full
+```
+
 ## Advanced Usage
 
 Built-in rules are limited; not all inputs yield ideal results. Adjust rules in config.toml as needed — proper rule configuration significantly improves retrieval quality.
@@ -383,6 +464,25 @@ filter_ak_map = ["Amazon_AWS_AccessKeyID"]    # dict keys: sub-key name to drop
 
   Removal wins (an item present in both the rule array and __removed__ is removed); a mistyped key or item text is reported at startup instead of failing silently.
 - TOML regex syntax: single-quoted literal strings preserve backslashes verbatim, ideal for regex rules like '.*accessKeyId.*".*?"'. Use double-quoted strings with doubled backslashes only when the rule contains single quotes.
+- AI semantic review is off by default: enable it in the [ai_verify] section of the workspace config.toml with at least one provider (or generate it with the `python app.py init --section ai` wizard):
+
+```toml
+[ai_verify]
+enabled = true
+timeout = 60              # request timeout in seconds
+batch_size = 5            # files sent per batch
+granularity = "method"    # method = send only the method body around the hit; file = send the whole file
+max_file_tokens = 6000    # per-file token cap
+
+[ai_verify.provider.local-ollama]
+kind = "openai_compatible"       # openai_compatible (OpenAI/DeepSeek/GLM/Kimi/Qwen/Ollama/vLLM) or anthropic
+base_url = "http://127.0.0.1:11434/v1"
+api_key = "${MY_API_KEY}"        # ${ENV_VAR} references keep plaintext keys out of the file
+model_text = "qwen2.5-coder:7b"  # per-capability slots: model_text / model_vision / model_audio
+priority = 0                     # lower wins; a base_url on this machine (127.0.0.1/localhost) is top priority by default
+```
+
+  Once enabled, pii/credentials hits are sent to an LLM for confirm/reject/unknown verdicts; images under the decoded output go to a vision model and audio to transcription. Results are written back to the report's ai_verdict and ai_assets. Text review tries providers by priority and falls back to the next one on error; vision/audio use the first provider with the matching model slot. Reports are still written when every provider fails. Reviewed content leaves the machine, so prefer a local model.
 
 ### Configuration Items
 ```
@@ -399,6 +499,8 @@ sniffer_filter: Network sniffing ignored suffixes (static/binary resources)
 headers: Request headers for auto-download
 data: Request body for auto-download
 method: Request method for auto-download
+ai_verify: AI semantic review (off by default): enabled/timeout/batch_size/verify_buckets (buckets sent for review, default pii+credentials)/granularity (method|file)/max_file_tokens/asset_max_count (multimodal file count cap)/asset_max_mb (per-file size cap in MB), plus the [ai_verify.provider.<name>] multi-instance table (kind/base_url/api_key/model_text|vision|audio/priority)
+dex_strings_direct: DEX input parsing mode (only applies when a single .dex is the input; APKs go through apktool and are unaffected): true = direct binary string extraction (default, seconds, artifacts scanned line by line); false = full baksmali decompilation (minutes for large dex, component fingerprints matched by smali path, host and version available). A personal setting that rule-library upgrades never touch
 ```
 
 ## FAQ
