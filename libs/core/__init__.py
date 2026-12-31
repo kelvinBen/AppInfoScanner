@@ -11,6 +11,7 @@ import tempfile
 import types
 import tomllib
 import platform
+import re
 import subprocess
 from libs.core import default_config
 from libs.core import i18n
@@ -246,6 +247,9 @@ out_keep_days = 7
 
 redact_mode = "none"
 
+# hash 档产物的形态(前8位...#指纹8位, 原值不足8位时前缀更短)
+_REDACTED_FORM = re.compile(r".{0,8}\.\.\.#[0-9a-f]{8}")
+
 
 def redact(value):
     # 值脱敏: hash=前8位+指纹, full=遮蔽; none 原样
@@ -253,9 +257,14 @@ def redact(value):
         return value
     if redact_mode == "full":
         return "<redacted>"
+    # 幂等: 已是 hash 档产物的值原样返回——续扫回放的命中写缓存时已脱过一次,
+    # 再脱一次会让同一机密拿到第二个指纹(续扫报告与首扫报告对不上)
+    if isinstance(value, str) and _REDACTED_FORM.fullmatch(value):
+        return value
     import hashlib
-    fp = hashlib.sha256(str(value).encode("utf-8", "ignore")).hexdigest()[:8]
-    return "{}...#{}".format(str(value)[:8], fp)
+    text = str(value)
+    fp = hashlib.sha256(text.encode("utf-8", "ignore")).hexdigest()[:8]
+    return "{}...#{}".format(text[:8], fp)
 
 
 # 任务级异常与语义化退出码(0 成功/1 文件错误/2 检测到壳/3 超时/4 环境缺失)
