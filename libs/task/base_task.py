@@ -108,7 +108,8 @@ class BaseTask(object):
                     # 命中回放: 缓存的命中回填 result_dict, 续扫报告不空壳
                     self.result_dict.setdefault(cached.get("path", item), set()).update(hits)
                     replayed += len(hits)
-                else:
+                elif not isinstance(hits, list):
+                    # 缺 hits 键才是旧缓存; hits 为空列表是首扫确实未命中的合法结果
                     stale_cache = True
                 continue
             # 保留(路径, md5)对: 建缓存时直接复用, 不对同一文件算第二遍 MD5
