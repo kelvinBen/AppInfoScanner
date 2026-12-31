@@ -66,7 +66,11 @@ def _extract_md5(text):
 
 # 更新源出口校验: 仅 https + 发行源域名白名单(环回/私网/链路本地/IP 字面量与
 # file:// 等非 http(s) 协议天然被拒), 并做解析后 IP 边界(域名解析进内网也拒)
-_DOWNLOAD_HOST_SUFFIXES = ("github.com", "objects.githubusercontent.com")
+# github.com 是浏览器下载地址; 字节经 302 落到对象存储, 现役资产域是
+# release-assets.githubusercontent.com(2026-12 实测), objects.githubusercontent.com
+# 是旧域一并保留。只登记具体主机, 不放宽到 githubusercontent.com 整个后缀
+_DOWNLOAD_HOST_SUFFIXES = ("github.com", "objects.githubusercontent.com",
+                           "release-assets.githubusercontent.com")
 
 # 任何情况下都不接受的解析结果: 组播/未指定地址/保留段没有合法发行源
 _NEVER_ALLOWED_IP_FLAGS = ("is_multicast", "is_unspecified", "is_reserved")
@@ -104,6 +108,10 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# 需要手动逐跳复验的状态码
+_REDIRECT_STATUS = (301, 302, 303, 307, 308)
+
+
 # 出口受控请求(更新链路唯一入口): 每跳过 assert_https_host(https+域名白名单
 # +解析后 IP 边界), 禁自动重定向改手动逐跳, 每跳重新校验
 def safe_urlopen(url, timeout=15, suffixes=_DOWNLOAD_HOST_SUFFIXES, max_hops=4, local_ok=False):
@@ -113,8 +121,16 @@ def safe_urlopen(url, timeout=15, suffixes=_DOWNLOAD_HOST_SUFFIXES, max_hops=4, 
         assert_https_host(current, suffixes, local_ok=local_ok)
         req = urllib.request.Request(current, headers={"User-Agent": "AppInfoScanner"})
         opener = urllib.request.build_opener(_NoRedirect)
-        resp = opener.open(req, timeout=timeout)
-        if resp.status in (301, 302, 303, 307, 308):
+        try:
+            resp = opener.open(req, timeout=timeout)
+        except urllib.error.HTTPError as err:
+            # 禁自动重定向后 urllib 不返回 3xx 响应, 而是抛 HTTPError(code=3xx):
+            # 重定向信号只能从异常上取。此前只认返回值里的 status, 逐跳复验永远
+            # 走不到, 任何带重定向的下载(GitHub 资产全部如此)都以裸 302 失败
+            if err.code not in _REDIRECT_STATUS:
+                raise
+            resp = err
+        if resp.status in _REDIRECT_STATUS:
             location = resp.headers.get("Location", "")
             resp.close()
             if not location:
